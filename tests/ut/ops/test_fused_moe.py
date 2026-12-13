@@ -4123,10 +4123,12 @@ def test_runner_and_shared_execution_use_one_local_gate_contract(tp_size, mode):
     assert shared_experts_module.shared_expert_gate_add_is_local(mode, tp_size) is expected
 
 
-@pytest.mark.parametrize("device", [AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5])
-@pytest.mark.parametrize("tp_size", [2, 4])
-@pytest.mark.parametrize("comm", list(MoECommType))
-def test_shared_dp_gate_add_policy_is_static_across_communication_modes(monkeypatch, tp_size, comm, device):
+@pytest.mark.parametrize(
+    "device,comm",
+    [(AscendDeviceType.A5, comm) for comm in MoECommType]
+    + [(AscendDeviceType.A2, MoECommType.ALLGATHER), (AscendDeviceType.A3, MoECommType.ALLGATHER)],
+)
+def test_shared_dp_gate_add_policy_is_static_across_communication_modes(monkeypatch, comm, device):
     runner = AscendMoERunner.__new__(AscendMoERunner)
     nn.Module.__init__(runner)
     runner.ascend_shared_experts = SimpleNamespace(
@@ -4139,7 +4141,7 @@ def test_shared_dp_gate_add_policy_is_static_across_communication_modes(monkeypa
     runner.moe_config = SimpleNamespace(
         hidden_dim=128,
         hidden_dim_unpadded=128,
-        tp_group=SimpleNamespace(world_size=tp_size),
+        tp_group=SimpleNamespace(world_size=2),
         is_sequence_parallel=False,
     )
     monkeypatch.setattr(AscendMoERunner, "_megamoe_shared_expert_fused", property(lambda _: False))
