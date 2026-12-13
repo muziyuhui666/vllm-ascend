@@ -18,11 +18,8 @@ import torch.nn.functional as F
 @pytest.mark.parametrize("use_combine", [False, True])
 def test_model_textgr_combines_final_weights_and_selects_norm(rows, enabled, expected, use_combine):
     path = Path(__file__).resolve().parents[3] / "vllm_ascend/models/qwen4_exp/hc_fused.py"
-    node = next(
-        node
-        for node in ast.parse(path.read_text(encoding="utf-8")).body
-        if isinstance(node, ast.ClassDef) and node.name == "AscendTextGatedResidual"
-    )
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    node = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "AscendTextGatedResidual")
     residual = torch.ones((rows, 128), dtype=torch.bfloat16)
     block = torch.ones((rows, 32), dtype=torch.bfloat16)
     weights = torch.full((rows, 4), 1.5, dtype=torch.bfloat16)
@@ -35,7 +32,13 @@ def test_model_textgr_combines_final_weights_and_selects_norm(rows, enabled, exp
         "_hc_combine_final_norm_segmented": Mock(return_value=(combined, normalized)),
     }
     scope = {"GatedResidual": object, "torch": torch, **selectors}
-    exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), scope)
+    constants = [
+        n
+        for n in tree.body
+        if isinstance(n, ast.Assign)
+        and any(isinstance(t, ast.Name) and t.id == "_HC_SEGMENTED_NORM_MIN_ROWS" for t in n.targets)
+    ]
+    exec(compile(ast.Module(body=[*constants, node], type_ignores=[]), str(path), "exec"), scope)
     cls = scope[node.name]
     module = SimpleNamespace(
         _textgr_enabled=True,

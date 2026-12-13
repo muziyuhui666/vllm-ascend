@@ -15,7 +15,7 @@
 
 ### Row-pair and fused-norm variants
 
-- `_hc_combine_final_rowpair`: Automatically selected on the validated A2/A3/A5 Qwen4Exp path when `rows >= 16`, `rows % 2 == 0`, `hc_count <= 8`, `group_dim <= 4096`, and inputs are contiguous, processing two adjacent rows per program to amortize scalar addressing.
+- `_hc_combine_final_rowpair`: Selected on the supported A2/A3/A5 path for full block-output rows with at least 16 rows, at most 8 channels and group width at most 4096. These named limits bound the tuning regime, not the valid interface. The kernel handles odd final rows and independent row strides; neither even row counts nor fully contiguous tensors are required. Small-row calibration favors the stream-tiled path, while unrolling 9 channels is slower in the measured A3 case. Widths outside the bounded regime retain the general path. Device evidence applies only to the explicitly tested hardware/revision.
 - `_hc_combine_final_norm` / `_hc_combine_final_norm_segmented`: Fuses final-weight residual combine with grouped Gemma RMSNorm (`rows >= 80` selects the 2-segment reduction variant) for ACLGraph-captured `AscendTextGatedResidual.combine_and_mix` (`rows <= 256`), paired with `_hc_down_silu_inject` for merged down/injection activation.
 
 ## Parameters
@@ -45,7 +45,7 @@ and reuses it for all four residual channels. Other dtypes/geometries retain
 the original stream-tiled implementation. Both paths honor input row strides,
 optional final injection weights, FP32 arithmetic and out-of-place output.
 
-`test_qwen_v4_tiling.py` covers this specialization and fallback with empty,
+`test_qwen4_exp_hc_moe_tiling.py` covers this specialization and fallback with empty,
 decode-sized and prefill-sized batches, strided rows and multiple dtypes.
 This added coverage does not turn the historical A3 measurements below into
 validation results for the current main-based revision.
