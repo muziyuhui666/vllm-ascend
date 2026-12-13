@@ -4,22 +4,14 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.dcp_test_utils import assert_dcp_close
 from vllm_ascend.ops.triton.qwen4_exp.moe_gate_add import shared_expert_gate_add
 
 
 def _assert_accuracy(actual, expected):
     """Apply the dtype-specific contribution quality bar to finite outputs."""
-    rtol, atol, maximum = {
-        torch.float16: (2**-9, 2**-9, 0.1),
-        torch.bfloat16: (2**-6, 2**-6, 1.0),
-        torch.float32: (2**-10, 2**-16, 0.01),
-    }[actual.dtype]
     assert actual.shape == expected.shape and actual.dtype == expected.dtype
-    error = (actual.double() - expected.double()).abs()
-    assert torch.isfinite(error).all()
-    if error.numel():
-        assert (error <= atol + rtol * expected.double().abs()).double().mean() >= 0.99
-        assert error.max() <= maximum
+    assert_dcp_close(actual, expected)
 
 
 @pytest.mark.parametrize(
