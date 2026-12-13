@@ -5,16 +5,28 @@ import torch
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
 
+# One bounded vector geometry for the contiguous Qwen expert outputs. Eight
+# rows preserve vector gate rounding and avoid the old small/large-batch split;
+# 512 features cap each program at 4096 elements. These are tiling choices,
+# not restrictions on supported rows or hidden widths.
+_GATE_ADD_ROWS_PER_TILE = 8
+_GATE_ADD_FEATURES_PER_TILE = 512
 
-def shared_expert_gate_add(shared: torch.Tensor, gate: torch.Tensor, routed: torch.Tensor) -> torch.Tensor:
-    """Fuse a token-local shared gate with an already-reduced routed output."""
-    if routed.shape != shared.shape:
-        raise ValueError("Expected matching shared/routed matrices")
-    return _shared_expert_gate_add_impl(shared, gate, routed, 0)
 
+def shared_expert_gate_add(
+    shared: torch.Tensor,
+    gate: torch.Tensor,
+    routed: torch.Tensor,
+    routed_row_offset: int | None = None,
+) -> torch.Tensor:
+    """Fuse gating and addition of an already-reduced routed output.
 
-def _shared_expert_gate_add_fake(shared: torch.Tensor, gate: torch.Tensor, routed: torch.Tensor) -> torch.Tensor:
-    return torch.empty(shared.shape, dtype=shared.dtype, device=shared.device)
+    Omit the offset for matching local matrices. An explicit nonnegative offset
+    selects a contiguous token shard; routed rows past its end are padding and
+    must be discarded by the caller after gathering. TP-partial outputs are
+    never valid inputs.
+    """
+    return torch.ops.vllm.ascend_shared_expert_gate_add(shared, gate, routed, routed_row_offset)
 
 
 @triton.jit(do_not_specialize=["rows", "routed_rows", "routed_row_offset"])
@@ -49,28 +61,17 @@ def _shared_expert_gate_add_kernel(
     tl.store(output_ptr + row[:, None] * WIDTH + col[None, :], gated + r, mask)
 
 
-def shared_expert_gate_add_shard(
+def _validate_inputs(
     shared: torch.Tensor,
     gate: torch.Tensor,
     routed: torch.Tensor,
-    routed_row_offset: int,
-) -> torch.Tensor:
-    """Add a token shard of an already-reduced routed output before TP gather.
-
-    Replicated shared-expert weights produce complete token-local values.
-    Only padding beyond routed.shape[0] is masked; the caller must discard
-    those rows after gathering. TP-partial routed inputs are not supported.
-    """
-    return torch.ops.vllm.ascend_shared_expert_gate_add_shard(shared, gate, routed, routed_row_offset)
-
-
-def _shared_expert_gate_add_impl(
-    shared: torch.Tensor,
-    gate: torch.Tensor,
-    routed: torch.Tensor,
-    routed_row_offset: int,
-) -> torch.Tensor:
-    if routed_row_offset < 0:
+    routed_row_offset: int | None,
+) -> int:
+    if routed_row_offset is None:
+        if routed.shape != shared.shape:
+            raise ValueError("Expected matching shared/routed matrices without a shard offset")
+        routed_row_offset = 0
+    elif routed_row_offset < 0:
         raise ValueError("Routed row offset must be nonnegative")
     if shared.ndim != 2 or routed.ndim != 2 or routed.shape[1] != shared.shape[1] or gate.shape != (shared.shape[0], 1):
         raise ValueError("Expected matching shared/routed matrices and a [tokens, 1] gate")
@@ -80,16 +81,24 @@ def _shared_expert_gate_add_impl(
         raise ValueError("Shared-expert inputs must have matching dtypes and devices")
     if shared.stride(1) != 1 or routed.stride(1) != 1:
         raise ValueError("Shared-expert activation features must be contiguous")
+    return routed_row_offset
+
+
+def _shared_expert_gate_add_impl(
+    shared: torch.Tensor,
+    gate: torch.Tensor,
+    routed: torch.Tensor,
+    routed_row_offset: int | None = None,
+) -> torch.Tensor:
+    routed_row_offset = _validate_inputs(shared, gate, routed, routed_row_offset)
     output = torch.empty(shared.shape, dtype=shared.dtype, device=shared.device)
     rows, width = shared.shape
     if rows and width:
         # Keep gate arithmetic vector-valued even for small Decode shards.
         # The scalar lowering can discard BF16 intermediate rounding despite
         # enable_fp_fusion=False; the row kernel preserves both casts.
-        # Wide feature tiles reduce scheduling overhead for short token batches;
-        # larger batches use more rows per tile to sustain memory throughput.
-        block_m, block_n = (2, 2048) if rows <= 512 else (8, 512)
-        block_n = min(block_n, triton.next_power_of_2(width))
+        block_m = _GATE_ADD_ROWS_PER_TILE
+        block_n = min(_GATE_ADD_FEATURES_PER_TILE, triton.next_power_of_2(width))
         _shared_expert_gate_add_kernel[(triton.cdiv(rows, block_m), triton.cdiv(width, block_n))](
             shared,
             gate,
@@ -109,29 +118,19 @@ def _shared_expert_gate_add_impl(
     return output
 
 
-def _shared_expert_gate_add_shard_fake(
+def _shared_expert_gate_add_fake(
     shared: torch.Tensor,
     gate: torch.Tensor,
     routed: torch.Tensor,
-    routed_row_offset: int,
+    routed_row_offset: int | None = None,
 ) -> torch.Tensor:
-    if routed_row_offset < 0:
-        raise ValueError("Routed row offset must be nonnegative")
+    _validate_inputs(shared, gate, routed, routed_row_offset)
     return torch.empty(shared.shape, dtype=shared.dtype, device=shared.device)
 
 
 direct_register_custom_op(
-    op_name="ascend_shared_expert_gate_add_shard",
-    op_func=_shared_expert_gate_add_impl,
-    fake_impl=_shared_expert_gate_add_shard_fake,
-    mutates_args=[],
-    dispatch_key="PrivateUse1",
-)
-
-
-direct_register_custom_op(
     op_name="ascend_shared_expert_gate_add",
-    op_func=shared_expert_gate_add,
+    op_func=_shared_expert_gate_add_impl,
     fake_impl=_shared_expert_gate_add_fake,
     mutates_args=[],
     dispatch_key="PrivateUse1",

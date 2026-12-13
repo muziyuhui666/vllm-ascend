@@ -1,125 +1,67 @@
 # Shared expert gate and add
 
-Computes `sigmoid(gate) * shared + routed` in one kernel. The sigmoid and
-product are rounded to their original tensor dtype before the next operation,
-preserving the eager intermediate rounding. FP contraction is disabled.
+## Description
 
-Inputs are same-device, same-dtype FP16/BF16/FP32 tensors. Shared and routed
-have shape `[tokens, hidden]` with contiguous features; their token strides
-may differ. Gate has shape `[tokens, 1]`, including strided views. Output is
-a newly allocated contiguous tensor. Inputs are not mutated.
+- **Function**: Fuse shared-expert gating and addition to an already-reduced routed output. The production caller is `AscendSharedExperts._apply_output_gate`, for MoE layers with a token-local shared-expert gate, including Qwen4Exp.
+- **Formula**: `output[m,h] = cast_dtype(cast_dtype(shared[m,h] * cast_dtype(sigmoid(gate[m,0]))) + routed[m+o,h])`. Routed rows past the live row count in an explicit shard contribute zero.
+- **Algorithm flow**:
+    1. The public wrapper calls one registered CustomOp; its backend validates metadata and allocates the output.
+    2. One two-dimensional Triton kernel loads shared/routed tiles and one gate per row, masking feature and shard tails.
+    3. Arithmetic uses FP32, with casts to the input dtype after sigmoid and multiplication. FP contraction is disabled.
+    4. Empty outputs return without a device launch.
+- **Supported modes**: No device-specific kernel branch. The preceding revision was tested on Atlas A3. Current-revision device evidence belongs in the PR; A2 and 950PR/950DT need independent validation. A3 results are not A5 validation.
 
-The intended caller is Qwen shared-expert finalization after all required
-reductions and output transforms. Gate application must not move across a
-reduction unless the token ownership and reduction semantics permit it.
-The MoE runner integrates this path for sequence-parallel tokens with
-replicated shared-expert weights, unit routed scaling, no routed output
-transform or hidden padding, and no superkernel. The shared stream waits for
-the routed tensor before reading it. Other layouts retain their existing
-gate, communication and addition order. Model validation and NPU performance
-validation are pending.
+## Parameters
 
-Both public interfaces use one vector-valued two-dimensional Triton kernel.
-Ordinary token-local inputs are the offset-zero case; token shards provide the
-routed row offset and live row count. The launcher uses a 2-row/at-most-2048-feature tile for up to 512 rows and an
-8-row/at-most-512-feature tile for larger batches. Feature tiles are capped at
-the next power of two of the width. Masks handle feature tails and padding;
-there is no separate scalar fallback. Both geometries keep gates vector-valued.
-A3 graph timing motivated the two geometries; other-device performance remains
-subject to the validation results reported for the PR.
-Width, strides, dtype and tile geometry specialize; token counts and routed row
-offsets do not. No warmup registration is added yet.
+| Parameter | Input/Output/Attribute | Description | Data type | Data format |
+| --- | --- | --- | --- | --- |
+| `shared` | Input | Complete shared-expert values, `[M,H]` | FP16/BF16/FP32 | ND; feature stride 1 |
+| `gate` | Input | One logit per shared row, `[M,1]` | Same as shared | ND; independent row stride |
+| `routed` | Input | Already-reduced routed values, `[R,H]` | Same as shared | ND; feature stride 1 |
+| `routed_row_offset` | Optional attribute | Default `None` requires `R=M`; a nonnegative integer selects a shard | Optional integer | Scalar |
+| Return value | Output | Fresh contiguous `[M,H]`; inputs are not mutated | Same as shared | ND |
 
-Correctness reference and test:
-`tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_shared_expert_gate_add.py`.
+## Constraints
 
-Run on NPU with `pytest -q` and the test path above. No performance result
-is claimed until matched single-operator and model profiling is collected.
+- Inputs have the same dtype and device. Numerical execution uses NPU; FakeTensor execution only supplies metadata.
+- Omitting the offset requires identical shared/routed shapes. Explicit `0` selects a shard starting at zero and permits trailing padding. This distinction preserves strict ordinary-input validation.
+- Shard callers validate TP token ownership, live rows and padding, then trim gathered padding. Masked rows retain the gated shared value and are not valid output tokens.
+- TP-partial expert values are unsupported even if their shapes match. Required routed reduction precedes this operation. The caller waits on the routed-ready event after shared gate projection; the outer runtime must not reduce the combined result twice.
+- Model guards exclude nonunit routed scaling, routed transforms, hidden padding and superkernel execution; these require different computation/communication contracts. Replicated-weight shard integration remains A5-only; this cleanup does not broaden that rollout.
+- Inference-only, out-of-place. One public wrapper and `vllm::ascend_shared_expert_gate_add` serve ordinary and shard calls, with a FakeTensor implementation and no mutated arguments.
+- Tiling is internal. Gates stay vector-valued even for one row: prior scalar lowering lost BF16 intermediate rounding despite explicit casts and disabled contraction.
+- One fixed 8-row, at-most-512-feature tile removes token-count thresholds. It caps the tile at 4096 elements and was selected using contiguous Qwen output layouts; strided layouts remain supported. Calibration of padded stress layouts alone had favored a different geometry and was not representative of the model. One-row overhead and other-device performance must be reported rather than hidden by another scalar fallback.
 
-## Replicated shared-expert token shards
+### Compilation and warmup
 
-`shared_expert_gate_add_shard(shared, gate, routed, routed_row_offset)` accepts
-complete shared-expert values for a contiguous token shard and the complete,
-already-reduced routed tensor. The output shard is gathered with the existing
-TP all-gather; padding rows are trimmed by the original finalizer. Routed loads
-past the live row count are masked. This interface never accepts TP-partial
-shared weights or unreduced routed outputs.
+`WIDTH`, row strides, `BLOCK_M` and `BLOCK_N` are constexpr addressing/geometry keys. Pointer dtype/alignment, compiler/backend and options may add variants. Row indices are widened before stride multiplication. `enable_fp_fusion=False` preserves intermediate rounding.
 
-The runner enables this path only for `SHARED_EXPERT_DATA_PARALLEL_ONLY`.
-MC2, ALLTOALL and FUSED_MC2 already reduce routed output. ALLGATHER without SP
-moves the original routed TP reduction inside the opaque forward entry, before
-joining token shards. The outer graph skips a second reduction. Fusion policy
-is static across communication modes, avoiding a graph specialization that
-could accidentally omit shared output when a later step changes mode. Routed transforms, scaling and hidden
-padding retain the existing fusion guards. Existing SP+SEDP and TP1 paths are
-unchanged. Stream readiness is joined only after gate projection, before the
-first routed tensor read.
+`rows`, `routed_rows` and `routed_row_offset` are runtime integers marked `do_not_specialize`. Their values alone do not intentionally specialize the kernel; tile changes still do. One source kernel is not one binary for all layouts.
 
-`routed_rows` and `routed_row_offset` are runtime scalar arguments marked
-`do_not_specialize`; they do not introduce a new Triton variant per batch or TP
-rank. The same matrix kernel serves ordinary and sharded inputs on all supported
-devices. Width, strides, dtype and tile geometry may still produce variants.
-Row offsets are widened before stride multiplication to avoid int32 overflow.
-Crossing the 512-row tiling boundary can compile one additional geometry variant;
-changing row counts inside either regime reuses its compiled kernel.
+Python `None` versus an integer selects the metadata contract. Frontend graph guards and graph-cache keys are separate from Triton specialization and are not disabled by `do_not_specialize`.
 
-Tests: `test_shared_expert_gate_add_shard_before_gather` covers TP2/TP4 token
-partitioning, odd row counts, masked final shards, independent row strides,
-BF16/FP32 and 128/2560/10240 features. CPU runner tests cover every communication
-mode, reduction guard and rejected weight-sharded layouts. Operator timing and
-end-to-end profiling evidence are recorded separately in the experiment report.
+No separate warmup registration is added. Model warmup, graph capture and serving use the same public wrapper. Report cold compilation, disk-cache restoration and steady execution separately; a cache-size unit test is not serving-wide compilation evidence. Persistent workspace is N/A. Each invocation allocates one output; graph output retention is managed by the framework allocator.
 
-### Model rollout boundary
+## Origin and Differences
 
-Only A5 enables the replicated-token-shard runner policy. A2/A3 retain their
-existing runner decisions; this refactor does not broaden model dispatch or
-move communication. The two public operator schemas are retained for existing
-callers, but both use the same backend validation and Triton implementation.
-A5 local/SP/TP1 calls remain the offset-zero case of the shard interface.
-Operator and model validation for the unified implementation is recorded in
-the PR evidence; earlier results apply only to their stated commit.
+- **Origin**: Developed in vLLM Ascend, not an upstream Triton override; override-table registration is N/A.
+- **Differences**:
+    - Replaces materialized Sigmoid, Mul and Add with one kernel.
+    - Supports ordinary matrices and replicated-weight token shards through one interface.
+    - Preserves low-precision rounding, row strides, padding and communication order.
+    - Removes scalar/multirow/shard kernel duplication and device-specific wrapper selection.
 
-### Small-row intermediate-rounding regression
+## Test Cases
 
-On the tested A5 Triton/CANN combination, scalar-gate arithmetic did not preserve
-BF16 intermediate rounding despite explicit dtype casts and disabled FP contraction.
-For `shared=0.5546875`, `gate=1`, `routed=-0.234375`, the scalar kernel returned
-`0.171875` instead of the materialized eager result `0.169921875`. The vector-valued
-matrix path matches this reference. The model selects it for A5 token shards and
-local/SP outputs; A2/A3 dispatch is unchanged.
+The independent reference is `torch.sigmoid(gate) * shared + routed`, with explicit shard slicing. Qwen4Exp uses hidden width 2560. Coverage includes Decode/MTP and Prefill rows, TP2/TP4 tails, independent row strides, empty outputs and feature tails. Other widths exercise interface boundaries rather than claimed model shapes.
 
-Regression tests require exact BF16 results at short-row boundaries and graph
-replay, and compare all 65280 finite BF16 sigmoid inputs with the native operation.
-The direct model-caller tests cover both local/SP and TP1 layouts. These targeted
-tests complement the full model GPQA comparison; they do not replace it.
+General accuracy follows the contribution quality bar: at least 99% of elements meet the dtype-specific mixed tolerance, with its maximum absolute error limit. Historical BF16 rounding regressions require exact agreement, including changed-input graph replay.
 
-### Runtime reduction after opaque fusion
+```bash
+pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_shared_expert_gate_add.py
+TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -sv tests/ut/ops/test_shared_gate_add_compile.py tests/ut/ops/test_shared_gate_add_layout.py
+```
 
-The shard fusion reduces an unreduced routed tensor inside `_forward_impl` and
-returns an already-combined complete output. This status is distinct from the
-communication backend's routed-only reduction status. The outer runtime reduction
-op must query `_shared_gate_add_returns_reduced_output` before reducing again.
-A tracing-time boolean passed to the outer hook is insufficient: the hook's
-runtime op deliberately re-evaluates the active communication mode.
+CPU tests cover registration, FakeTensor/fullgraph and shard metadata; they do not prove NPU numerical correctness. Device tests cover numerical output and observed compilation reuse.
 
-Keep the routed-only predicate unchanged for the inner reduction. The new
-complete-output predicate is used only by the outer runtime op after fusion.
-Regression coverage exercises the inner forward and outer hook together, plus FX
-capture/replay across ALLGATHER and MC2 with fused and unfused controls.
-
-Token counts and shard offsets are runtime values excluded from JIT
-specialization. Width, strides, dtype and tile geometry remain specialized.
-Changing only the token count with the same layout reuses its compiled
-variant. There is no shape-based switch between separate kernel implementations.
-
-Prepared shared-expert activation packets are sent to the quantization method
-without upstream Tensor-only flattening. Ordinary Tensor inputs and custom
-communication operators keep their forward path. The adapter preserves TP
-gather/reduce and bias semantics; row-parallel packets must already be sharded.
-
-The public shard wrapper dispatches through
-`torch.ops.vllm.ascend_shared_expert_gate_add_shard`. Its FakeTensor implementation
-returns a fresh contiguous tensor with the shared input shape, dtype and device.
-The registered backend calls the private implementation, avoiding recursion.
-This boundary keeps Triton launch details out of the captured model graph;
-CPU FakeTensor/fullgraph tests cover tracing and NPU tests cover numerical execution.
+Performance comparisons distinguish native three-op, old fused and current implementations under identical shape/dtype/layout and graph settings. Old-fused versus unified timings are not the total native-to-fused gain. Profiling proves path selection, not end-to-end throughput improvement or model accuracy parity.

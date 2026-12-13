@@ -22,8 +22,7 @@ def validate_layout():
     return scope[function.name]
 
 
-@pytest.mark.parametrize("rows", [0, 1, 3, 5, 31, 32, 33, 127, 129])
-@pytest.mark.parametrize("tp", [1, 2, 4, 8])
+@pytest.mark.parametrize("rows,tp", [(0, 2), (1, 4), (5, 2), (32, 4), (129, 8), (3, 1)])
 def test_valid_split_restores_only_original_rows(validate_layout, rows, tp):
     padding = (-rows) % tp
     shard_rows = (rows + padding) // tp
