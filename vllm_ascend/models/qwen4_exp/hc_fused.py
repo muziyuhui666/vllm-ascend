@@ -74,7 +74,14 @@ def _in_aclgraph_capture_or_warmup() -> bool:
     return bool(callable(is_capturing) and is_capturing())
 
 
+# Keep the graph-only decomposition within the established Decode/MTP tuning
+# range. Larger Prefill batches use the stock TextGatedResidual implementation;
+# this is a rollout/performance boundary, not a kernel shape restriction.
 _HC_DECOMPOSED_MAX_ROWS = 256
+# Two-stream segmented normalization amortizes its setup at medium row counts.
+# Retain the conservative cross-device dispatch point; A3-only calibration is
+# not sufficient to lower this threshold for every supported device.
+_HC_SEGMENTED_NORM_MIN_ROWS = 80
 
 
 @lru_cache(maxsize=1)
@@ -334,7 +341,7 @@ class AscendTextGatedResidual(GatedResidual):
                 self.config.rms_norm_eps,
                 self.hc_count,
             )
-            if hidden_states.shape[0] >= 80:
+            if hidden_states.shape[0] >= _HC_SEGMENTED_NORM_MIN_ROWS:
                 combined, normalized = _hc_combine_final_norm_segmented(*combine_args)
             else:
                 combined, normalized = _hc_combine_final_norm(*combine_args)

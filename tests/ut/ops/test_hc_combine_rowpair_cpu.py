@@ -289,8 +289,8 @@ def test_segmented_norm_reuses_block_and_preserves_reference(
     [
         (15, True, False, False),
         (16, True, False, True),
-        (17, True, False, False),
-        (16, True, True, False),
+        (17, True, False, True),
+        (16, True, True, True),
         (16, False, False, False),
     ],
 )
@@ -316,6 +316,9 @@ def test_combine_final_dispatches_rowpair_only_in_validated_regime(rows, enabled
             cdiv=lambda a, b: (a + b - 1) // b, next_power_of_2=lambda n: 1 << (n - 1).bit_length()
         ),
         "_HC_COMBINE_FINAL_BLOCK_SIZE": 1024,
+        "_HC_ROWPAIR_MIN_ROWS": 16,
+        "_HC_ROWPAIR_MAX_CHANNELS": 8,
+        "_HC_ROWPAIR_MAX_GROUP_DIM": 4096,
         "_hc_combine_final_rowpair_kernel": KernelLauncher("rowpair"),
         "_hc_combine_final_kernel": KernelLauncher("single"),
     }

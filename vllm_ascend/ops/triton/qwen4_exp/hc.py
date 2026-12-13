@@ -647,6 +647,14 @@ def _hc_combine_final_rowpair(
     return output
 
 
+# Row-pair launch is a tuning policy, not a validity restriction. Small
+# batches use less work in the stream-tiled path; unrolling many channels
+# reverses the row-pair gain. Keep the established bounded feature regime.
+_HC_ROWPAIR_MIN_ROWS = 16
+_HC_ROWPAIR_MAX_CHANNELS = 8
+_HC_ROWPAIR_MAX_GROUP_DIM = 4096
+
+
 def _hc_combine_final(
     residual: torch.Tensor,
     block_output: torch.Tensor,
@@ -659,14 +667,10 @@ def _hc_combine_final(
     rows, group_dim, block_rows = _validate_combine_final_inputs(residual, block_output, injection, hc_count)
     if (
         _textgr_decomposed_nz_supported()
-        and rows >= 16
-        and rows % 2 == 0
+        and rows >= _HC_ROWPAIR_MIN_ROWS
         and block_rows == rows
-        and hc_count <= 8
-        and group_dim <= 4096
-        and residual.is_contiguous()
-        and block_output.is_contiguous()
-        and (injection is None or injection.is_contiguous())
+        and hc_count <= _HC_ROWPAIR_MAX_CHANNELS
+        and group_dim <= _HC_ROWPAIR_MAX_GROUP_DIM
     ):
         return _hc_combine_final_rowpair(residual, block_output, injection, hc_count, rows, group_dim)
     output = residual.new_empty(residual.shape)
