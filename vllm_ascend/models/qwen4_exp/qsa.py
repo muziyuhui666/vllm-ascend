@@ -816,7 +816,7 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         compression_kwargs = {} if source_row_map is None else {"source_row_map": source_row_map}
         if (
             use_qsa_hotpath()
-            and not fp8_quantized
+            and (not fp8_quantized or (packed_rows is None and source_row_map is None))
             and self.compress_ratio == 4
             and (packed_rows is not None or self._fused_norm_rope_eligible(raw_rows, positions))
             # Packed PCP rows already carry canonical MRoPE positions.
@@ -824,12 +824,14 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         ):
             norm = self.k_layernorm
             rotary_cache = self.rotary_emb._match_cos_sin_cache_dtype(raw_rows)  # noqa: SLF001
+            keys, scales = indexer_cache_views(compressed_cache) if fp8_quantized else (compressed_cache, None)
             fused = try_qsa_compress_groups_norm_rope_store(
                 *compression_args,
                 norm.weight,
                 rotary_cache,
-                compressed_cache,
+                keys,
                 norm.variance_epsilon,
+                **({"compressed_scale_cache": scales} if scales is not None else {}),
                 **({"packed_payload": packed_rows} if packed_rows is not None else {}),
                 **compression_kwargs,
             )
