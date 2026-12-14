@@ -76,7 +76,6 @@ class ChunkedVerifyKey:
     scale: float
     sp_beta: float
     threshold: float
-    zero_padding: bool = False
 
 
 @dataclass(frozen=True)
@@ -106,7 +105,6 @@ def _make_chunked_verify_jit() -> Any:
         hk = key.hk
         hv = key.hv
         L = key.window
-        zero_padding = key.zero_padding
         blocks = key.cube_block_cap
         normalize = key.normalize
         scale = key.scale
@@ -251,17 +249,6 @@ def _make_chunked_verify_jit() -> Any:
                         h = head * ratio + tid // _VALUE_ROWS_PER_SID
                         v = sid * _VALUE_ROWS_PER_SID + tid % _VALUE_ROWS_PER_SID
                         page = T.if_then_else(active_task, T.cast(PageIds[row * ids_strides[0]], "int64"), T.int64(0))
-                        # Monotone offsets cover [Off[0], Off[rows]). Divide only
-                        # the uncovered prefix and suffix among physical row tiles.
-                        if zero_padding:
-                            first_token = T.cast(Off[0], "int64")
-                            last_token = T.cast(Off[rows * off_strides[0]], "int64")
-                            for pad in T.unroll(L):
-                                index = row * L + pad
-                                if active_task and index < nt and (index < first_token or index >= last_token):
-                                    Out[index * out_strides[0] + h * out_strides[1] + v * out_strides[2]] = T.cast(
-                                        0.0, "bfloat16"
-                                    )
                         update_weights = T.alloc_local((L,), "float32")
                         for z0 in T.unroll(L):
                             update_weights[z0] = 0.0
@@ -704,15 +691,6 @@ def verify(
 ) -> torch.Tensor:
     if cube_block_cap < 1:
         raise ValueError("invalid cube_block_cap")
-    # Preserve caller-owned padding. The built-in chunked kernel can initialize
-    # its own output without a separate full-buffer zero operation.
-    zero_padding = (
-        kwargs.get("out") is None
-        and (chunked_kernel is None or isinstance(chunked_kernel, ChunkedVerifyJitKernel))
-        and v.device.type == "npu"
-    )
-    if zero_padding:
-        kwargs["out"] = torch.empty_like(v, memory_format=torch.contiguous_format)
     out, config, inputs = prepare(A_log, a, b, dt_bias, q, k, v, **kwargs)
     if out.device.type != "npu":
         raise ValueError("TileLang Verify requires Ascend NPU tensors")
@@ -754,15 +732,12 @@ def verify(
             scale,
             sp_beta,
             threshold,
-            zero_padding,
         )
         # Keep Q and K strided for Cube. Flatten the page pool without copying padding.
         # Only Q and K retain their token/head strides for the Cube copies.
         tensors = tuple(t if i in (4, 5) else flatten_strided(t) for i, t in enumerate(inputs))
         chunked_kernel(chunked_key, (*tensors[:7], tensors[7].reshape(-1, HEAD_DIM), *tensors[8:]), rows, pages)
     else:
-        if zero_padding:
-            out.zero_()
         _, strides, dtypes = zip(*desc)
         recurrent_key = RecurrentVerifyKey(
             tuple(dtypes),
