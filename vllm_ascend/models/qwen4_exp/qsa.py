@@ -1764,8 +1764,15 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
 
         if (
             not hisparse
-            and kv_format is QSAKVCacheFormat.BF16
-            and indexer_format is QSAIndexerFormat.BF16
+            and (
+                (kv_format is QSAKVCacheFormat.BF16 and indexer_format is QSAIndexerFormat.BF16)
+                or (
+                    use_mxfp8
+                    and indexer_format is QSAIndexerFormat.FP8_E4M3
+                    and not use_pcp
+                    and not self.is_mtp_qsa
+                )
+            )
             and use_qsa_hotpath()
             and self.attn_output_gate
             and vllm_config.lora_config is None
@@ -1787,7 +1794,9 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         return AutoWeightsLoader(self).load_weights(weights, mapper=mapper)
 
     def forward(self, positions: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
-        if (
+        # A merged C8 layer no longer owns an independent index_qk_proj.
+        # Keep the original fallback for all unmerged quantized layouts.
+        if not self.fuse_indexer_projection and (
             layer_kv_format(self) is not QSAKVCacheFormat.BF16
             or getattr(self.indexer, "qsa_indexer_format", QSAIndexerFormat.BF16) is not QSAIndexerFormat.BF16
         ):
