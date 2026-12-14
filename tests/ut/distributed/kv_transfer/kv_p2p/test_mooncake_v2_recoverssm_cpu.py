@@ -49,6 +49,8 @@ def _worker(monkeypatch, recover):
         tp_size=2,
         pcp_rank=0,
         pcp_size=1,
+        dcp_size=1,
+        dcp_rank=0,
         layer_name_to_group_index={"gdn": 0},
         layer_name_to_spec_index={"gdn": 0},
         kv_cache_specs=[descriptor],
