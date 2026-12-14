@@ -88,6 +88,7 @@ class TorchNPUProfilerWrapper(WorkerProfiler):
             ],
             with_stack=with_stack,
             profile_memory=profiler_config.torch_profiler_with_memory,
+            record_shapes=profiler_config.torch_profiler_record_shapes,
             # Preserve the mapping from the vLLM flag to Ascend module hierarchy collection.
             with_modules=profiler_config.torch_profiler_with_stack,
             experimental_config=experimental_config,
