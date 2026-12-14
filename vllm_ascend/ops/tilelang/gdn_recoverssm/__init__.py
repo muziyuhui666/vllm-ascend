@@ -226,8 +226,10 @@ def resolve_tilelang_ops(contract: GDNRecoverSSMContract, *, device_index: int =
                         scale_val,
                         float(softplus_beta),
                         float(softplus_threshold),
+                        zero_padding,
                     )
                     for qs, ks, vs in qkv_layouts
+                    for zero_padding in (False, True)
                 ]
             )
         # Even compatible caches can receive offset Q/K views during replay.

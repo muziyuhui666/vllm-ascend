@@ -168,3 +168,41 @@ def test_strided_qkv_and_non_divisible_56aiv_28aic_caps():
             atol=2e-4,
             rtol=2e-4,
         )
+
+
+def test_verify_chunked_padding_replay():
+    pytest.importorskip("torch_npu")
+    pytest.importorskip("tilelang.ascend.language")
+    from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.gdn_recoverssm_test_utils import (
+        model_inputs,
+        npu_device,
+    )
+    from vllm_ascend.ops.tilelang.gdn_recoverssm.verify import _default_verify_kernels, verify
+
+    device = npu_device()
+    inputs = model_inputs(device, 12, 4, 12, 128, 128)
+    offsets = torch.tensor([0, 4, 8, 12], device=device, dtype=torch.int32)
+    chunked, recurrent = _default_verify_kernels(torch.npu.current_device())
+    kwargs = dict(
+        checkpoint_state=torch.randn((4, 12, 128, 128), device=device, dtype=torch.bfloat16) * 0.02,
+        replay_cache=torch.zeros((4, 12, 4, 257), device=device, dtype=torch.float32),
+        query_start_loc=offsets,
+        state_indices=torch.tensor([1, 2, 3], device=device, dtype=torch.int32),
+        spec_query_len=4,
+        chunked_kernel=chunked,
+        recurrent_kernel=recurrent,
+    )
+    reference = torch.zeros_like(inputs[-1], memory_format=torch.contiguous_format)
+    verify(*inputs, **kwargs)
+    verify(*inputs, **kwargs, out=reference)
+    torch.npu.synchronize()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        result = verify(*inputs, **kwargs)
+    for bounds in ([1, 4, 4, 7], [0, 0, 0, 0], [0, 4, 8, 12]):
+        offsets.copy_(torch.tensor(bounds, device=device, dtype=torch.int32))
+        reference.zero_()
+        verify(*inputs, **kwargs, out=reference)
+        result.fill_(13)
+        graph.replay()
+        torch.testing.assert_close(result.cpu(), reference.cpu(), rtol=0, atol=0)
