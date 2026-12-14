@@ -42,6 +42,7 @@ from vllm_ascend.ascend_config import (
     EplbConfig,
     FinegrainedTPConfig,
     KVPPConfig,
+    MC2TokenCapacity,
     QuantizedAllReduceConfig,
     RejectionSamplerConfig,
     RlConfig,
@@ -1042,6 +1043,17 @@ class TestAscendConfig(TestBase):
         test_vllm_config = VllmConfig()
         ascend_config = init_ascend_config(test_vllm_config)
         self.assertEqual(get_ascend_config(), ascend_config)
+        budget = MC2TokenCapacity(tokens=2240, per_rank=2240)
+        ascend_config._mc2_token_capacity = budget
+        with draft_config_context():
+            draft = init_ascend_config(VllmConfig())
+        self.assertIs(get_ascend_config(), ascend_config)
+        self.assertIs(get_ascend_config()._mc2_token_capacity, budget)
+        self.assertIsNone(draft._mc2_token_capacity)
+        other = init_ascend_config(VllmConfig())
+        self.assertIs(get_ascend_config(), other)
+        self.assertIsNone(other._mc2_token_capacity)
+        self.assertIs(ascend_config._mc2_token_capacity, budget)
 
     @_clean_up_ascend_config
     def test_get_ascend_config_without_init(self):
@@ -1057,6 +1069,7 @@ class TestAscendConfig(TestBase):
         clear_ascend_config()
         with self.assertRaises(RuntimeError):
             get_ascend_config()
+        self.assertIsNone(init_ascend_config(test_vllm_config)._mc2_token_capacity)
 
     @_clean_up_ascend_config
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
@@ -2596,13 +2609,15 @@ class TestTopLevelSwitchTypeValidation(TestBase):
         # into kwargs and extra="forbid" catches it. Previously the factory
         # filtered by __pydantic_fields__ which stripped typos silently; now
         # only _NON_USER_INPUT_KEYS is stripped, so typos reach pydantic and are rejected.
-        vc = VllmConfig()
-        vc.additional_config = {"unknown_option": True}
-        with (
-            patch("vllm_ascend.ascend_config.importlib.util.find_spec", return_value=None),
-            self.assertRaises(ValueError),
-        ):
-            init_ascend_config(vc)
+        for key in ("unknown_option", "_mc2_token_capacity"):
+            vc = VllmConfig()
+            vc.additional_config = {key: True}
+            with (
+                self.subTest(key=key),
+                patch("vllm_ascend.ascend_config.importlib.util.find_spec", return_value=None),
+                self.assertRaises(ValueError),
+            ):
+                init_ascend_config(vc)
 
     @_clean_up
     @patch("vllm_ascend.ascend_config.logger.warning")

@@ -647,6 +647,14 @@ class ExpertOffloadConfig:
         return self
 
 
+@dataclasses.dataclass(frozen=True)
+class MC2TokenCapacity:
+    """Target-owned token-row bounds shared by its communication resources."""
+
+    tokens: int
+    per_rank: int
+
+
 @config
 class AscendConfig:
     """Configuration Object for additional_config from vllm.configs.
@@ -909,6 +917,10 @@ class AscendConfig:
     num_head_replica: int = 1
 
     # ---- private derived state (init=False) ----
+    # Published target config owns this initialization-only resource budget.
+    # Draft construction does not publish its temporary AscendConfig; replacing
+    # or clearing the target config therefore also replaces this budget.
+    _mc2_token_capacity: MC2TokenCapacity | None = dataclasses.field(default=None, init=False, repr=False)
     _megamoe_supported: bool = dataclasses.field(default=False, init=False, repr=False)
     _sparse_li_c8_layer_ids: set[int] = dataclasses.field(default_factory=set, init=False, repr=False)
     _sparse_li_c8_layer_names: set[str] = dataclasses.field(default_factory=set, init=False, repr=False)

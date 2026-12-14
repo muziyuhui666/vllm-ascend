@@ -10,9 +10,12 @@ from vllm.distributed import get_dp_group, get_ep_group, get_tensor_model_parall
 from vllm.forward_context import BatchDescriptor, get_forward_context, set_forward_context
 from vllm.logger import logger
 
-from vllm_ascend.ascend_config import get_ascend_config, is_deepgemm_mega_moe_requested, is_mega_moe_supported
-from vllm_ascend.device.device_config import get_ascend_device_type
-from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.ascend_config import (
+    MC2TokenCapacity,
+    get_ascend_config,
+    is_deepgemm_mega_moe_requested,
+    is_mega_moe_supported,
+)
 from vllm_ascend.device.hardware_profile import (
     HardwareCapability,
     MoECommPolicy,
@@ -267,17 +270,13 @@ def set_ascend_forward_context(
             pass
 
 
-_mc2_tokens_capacity: int | None = None
-_mc2_rank_tokens_capacity: int | None = None
 _reserved_mc2_mask: torch.Tensor | None = None
 
 
 def set_mc2_tokens_capacity(vllm_config, max_num_reqs, uniform_decode_query_len):
-    global _mc2_tokens_capacity, _mc2_rank_tokens_capacity
-    if _mc2_tokens_capacity is not None:
-        return
-
     ascend_config = get_ascend_config()
+    if getattr(ascend_config, "_mc2_token_capacity", None) is not None:
+        return
     use_mega_moe = use_cann_megamoe(vllm_config)
 
     # MegaMoe cannot fall back to another communication method per forward:
@@ -335,12 +334,15 @@ def set_mc2_tokens_capacity(vllm_config, max_num_reqs, uniform_decode_query_len)
     # keep the num_tokens_per_tp_rank less than mc2 tokens per rank limit
     else:
         num_tokens_per_tp_rank = min(num_tokens_per_tp_rank, _MC2_TOKENS_PER_RANK_LIMIT)
-    _mc2_tokens_capacity = num_tokens_per_tp_rank * tp_size
-    _mc2_rank_tokens_capacity = get_mc2_rank_tokens_capacity(vllm_config, _mc2_tokens_capacity)
+    capacity = num_tokens_per_tp_rank * tp_size
+    ascend_config._mc2_token_capacity = MC2TokenCapacity(
+        tokens=capacity, per_rank=get_mc2_rank_tokens_capacity(vllm_config, capacity)
+    )
 
 
 def get_mc2_tokens_capacity():
-    return _mc2_tokens_capacity
+    capacity = getattr(get_ascend_config(), "_mc2_token_capacity", None)
+    return None if capacity is None else capacity.tokens
 
 
 def get_standard_mc2_capacity(tp_size: int):
@@ -352,9 +354,16 @@ def get_standard_mc2_capacity(tp_size: int):
 
 
 def get_mc2_rank_tokens_capacity(vllm_config, capacity: int) -> int:
-    """Resolve a rank-invariant bound for the dispatcher's actual row layout."""
-    if _mc2_rank_tokens_capacity is not None:
-        return _mc2_rank_tokens_capacity
+    """Return input token rows per rank, not a routed/expanded token count.
+
+    The published target AscendConfig owns a frozen budget. Temporary MTP
+    configs can change PP/layout but must retain that resource's bounds.
+    Before budget initialization, derive the bound from the supplied layout:
+    SP splits the TP-aligned budget; PP/PCP/non-SP MegaMoE can retain all rows.
+    """
+    cached = getattr(get_ascend_config(), "_mc2_token_capacity", None)
+    if cached is not None:
+        return cached.per_rank
     tp_size = vllm_config.parallel_config.tensor_parallel_size
     if use_cann_megamoe(vllm_config):
         parallel = vllm_config.parallel_config
@@ -372,11 +381,12 @@ def set_mc2_mask(vllm_config, device):
     if _reserved_mc2_mask is not None:
         return
     if is_moe_model(vllm_config):
-        # A3 MegaMoe consumes the active mask directly as INT8.  Keep this
-        # ownership local to the MoE PR so it does not depend on a capability
-        # enum introduced by an unrelated GDN PR.
+        # The profile owns the preferred storage ABI; operator consumers
+        # remain responsible for any conversion their own ABI requires.
         mask_dtype = torch.bool
-        if use_cann_megamoe(vllm_config) and get_ascend_device_type() == AscendDeviceType.A3:
+        if use_cann_megamoe(vllm_config) and get_current_hardware_profile().supports(
+            HardwareCapability.CANN_MEGAMOE_INT8_MASK_STORAGE
+        ):
             mask_dtype = torch.int8
         _reserved_mc2_mask = torch.zeros(
             vllm_config.scheduler_config.max_num_batched_tokens, dtype=mask_dtype, device=device

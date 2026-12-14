@@ -267,7 +267,7 @@ class TestPrepareAndFinalize(unittest.TestCase):
         # masked tensor would be computed only for the operator call to drop
         # it. Every other combination still consumes the mask.
         is_padding = torch.tensor([False, True, True])
-        context = self._runner_padding_context(torch.tensor([True, True, True, False]), 4, is_padding)
+        context = self._runner_padding_context(torch.tensor([1, 1, 1, 0], dtype=torch.int8), 4, is_padding)
         cases = {
             # (moe_comm_type, use_mega_moe, a5, expected mask, cache written)
             "a5_megamoe": (MoECommType.FUSED_MC2, True, True, [True, True, True, False], False),
@@ -289,6 +289,10 @@ class TestPrepareAndFinalize(unittest.TestCase):
                 context.additional_kwargs.pop(_MC2_RUNNER_PADDING_MASK_KEY, None)
                 prepared = PrepareAndFinalizeWithMC2(self.moe_config).prepare(torch.randn(3, 8), torch.randn(3, 2))
                 self.assertEqual(prepared.mc2_mask.tolist(), expected)
+                self.assertEqual(
+                    prepared.mc2_mask.dtype,
+                    torch.int8 if comm_type is MoECommType.FUSED_MC2 and use_mega_moe else torch.bool,
+                )
                 self.assertEqual(_MC2_RUNNER_PADDING_MASK_KEY in context.additional_kwargs, cache_written)
 
     @patch("vllm_ascend.ops.fused_moe.prepare_finalize.get_tensor_model_parallel_world_size", return_value=1)

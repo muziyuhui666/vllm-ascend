@@ -261,7 +261,7 @@ def test_mtp_load_records_expert_layouts(monkeypatch, tmp_path, mixed, resolve_l
     monkeypatch.setattr(experts, "get_ascend_config", lambda: ascend_config)
     monkeypatch.setattr(afc, "get_ascend_config", lambda: ascend_config)
     monkeypatch.setattr(afc, "get_ep_group", lambda: SimpleNamespace(world_size=8))
-    monkeypatch.setattr(afc, "_mc2_tokens_capacity", 1024)
+    monkeypatch.setattr(afc, "get_mc2_tokens_capacity", lambda: 1024)
     monkeypatch.setattr(afc, "is_mega_moe_supported", lambda: True)
     monkeypatch.setattr(afc, "is_moe_model", lambda _: True)
     monkeypatch.setattr(afc, "is_drafter_moe_model", lambda _: True)

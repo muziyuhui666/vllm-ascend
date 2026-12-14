@@ -220,7 +220,7 @@ def test_a5_draft_full_graph_uses_descriptor_tokens(
     monkeypatch.setattr(afc, "get_ep_group", lambda: SimpleNamespace(world_size=8))
     monkeypatch.setattr(afc, "get_ascend_config", lambda: SimpleNamespace(enable_fused_mc2=1))
     monkeypatch.setattr(afc, "is_mega_moe_supported", lambda: True)
-    monkeypatch.setattr(afc, "_mc2_tokens_capacity", 1024)
+    monkeypatch.setattr(afc, "get_mc2_tokens_capacity", lambda: 1024)
     monkeypatch.setattr(
         afc,
         "get_current_hardware_profile",

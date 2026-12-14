@@ -24,6 +24,7 @@ import torch
 
 from tests.ut.base import TestBase
 from vllm_ascend import ascend_forward_context as afc
+from vllm_ascend.ascend_config import MC2TokenCapacity
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.ops.fused_moe.dataclass.router_input import MoeRouterInput
@@ -234,8 +235,18 @@ class TestTokenDispatcherWithMC2(TestBase):
         for cached_rank_capacity in (None, 1024, 4096):
             with (
                 self.subTest(cached_rank_capacity=cached_rank_capacity),
-                patch.object(afc, "_mc2_tokens_capacity", 4096),
-                patch.object(afc, "_mc2_rank_tokens_capacity", cached_rank_capacity),
+                patch.object(afc, "get_mc2_tokens_capacity", return_value=4096),
+                patch("vllm_ascend.ops.fused_moe.token_dispatcher.get_mc2_tokens_capacity", return_value=4096),
+                patch.object(
+                    afc,
+                    "get_ascend_config",
+                    return_value=SimpleNamespace(
+                        _mc2_token_capacity=(
+                            MC2TokenCapacity(4096, cached_rank_capacity) if cached_rank_capacity is not None else None
+                        ),
+                        enable_fused_mc2=0,
+                    ),
+                ),
             ):
                 ordinary = TokenDispatcherWithMC2()
                 fused = TokenDispatcherWithMC2(fused_mc2=True)
