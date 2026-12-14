@@ -519,3 +519,29 @@ def test_qsa_request_page_table_graph_replay(query_width):
         # Eager dispatch uses the actual request boundaries, including uneven draft widths.
         meta = prepare([2, 4, 3], [199, 267, 130], eager=True)
         torch.testing.assert_close(dispatch(meta), reference(), rtol=0, atol=0)
+
+
+@torch.inference_mode()
+def test_packed_used_q_replay_with_padding() -> None:
+    indices = torch.full((128, 515), -1, device="npu", dtype=torch.int32)
+    pos = torch.arange(128, device="npu", dtype=torch.int64)
+    lengths = torch.full((32,), 131072, device="npu", dtype=torch.int32)
+    owners = torch.arange(32, device="npu", dtype=torch.int32).repeat_interleave(4)
+    table = torch.zeros(32, 1120, device="npu", dtype=torch.int32)
+    offsets = torch.arange(0, 129, 4, device="npu", dtype=torch.int64)
+    used = torch.empty_like(lengths)
+
+    def run():
+        prepare_qsa_gbsa_inputs(indices, pos, lengths, owners, table, 1, offsets, used_q_out=used)
+
+    run()
+    torch.testing.assert_close(used.cpu(), torch.full((32,), 4, dtype=torch.int32))
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        run()
+    for count in (0, 1, 4):
+        lengths[3] = count
+        offsets[1] = count
+        used.fill_(-1)
+        graph.replay()
+        torch.testing.assert_close(used.cpu(), torch.minimum(offsets.cpu().diff().int(), lengths.cpu()))
