@@ -49,7 +49,6 @@ from vllm_ascend.ops.fused_moe.moe_utils import _pad_tokens_with_cat
 from vllm_ascend.ops.linear_op import (
     SharedExpertColumnParallelOp,
     SharedExpertRowParallelOp,
-    apply_prepared_linear,
 )
 from vllm_ascend.ops.triton.pad_rows import pad_rows
 from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
@@ -833,7 +832,7 @@ class AscendSharedExperts:
         self,
         hidden_states: LinearInput,
     ):
-        shared_gate_up, _ = apply_prepared_linear(self.layer.gate_up_proj, hidden_states)  # type: ignore
+        shared_gate_up, _ = self.layer.gate_up_proj(hidden_states)  # type: ignore
         return shared_gate_up
 
     def apply_activation(self, shared_gate_up: torch.Tensor):
@@ -845,7 +844,7 @@ class AscendSharedExperts:
         down_input: LinearInput,
         routed_output: PendingRoutedOutput | None = None,
     ):
-        shared_out, _ = apply_prepared_linear(self.layer.down_proj, down_input)  # type: ignore
+        shared_out, _ = self.layer.down_proj(down_input)  # type: ignore
         return self._apply_output_gate(
             hidden_states, shared_out, **({"routed_output": routed_output} if routed_output is not None else {})
         )
@@ -1186,7 +1185,7 @@ class AscendSharedExperts:
                 # W8A8MXFP remains on the registered linear-wrapper path.
                 assert isinstance(prepared_execution.gate_up_input, tuple)
                 quantized_x, pertoken_scale = prepared_execution.gate_up_input
-                gate_up = apply_prepared_linear(self.layer.gate_up_proj, (quantized_x, pertoken_scale))[0]
+                gate_up = self.layer.gate_up_proj((quantized_x, pertoken_scale))[0]
             else:
                 gate_up = self.part1(prepared_execution.gate_up_input)
 
