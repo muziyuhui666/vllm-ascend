@@ -2007,6 +2007,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             mrope_section=list(self.rotary_emb.mrope_section),
             rope_dim=self.rotary_emb.rotary_dim,
             index_projection=index_projection,
+            planar_kv=layer_kv_format(self) is QSAKVCacheFormat.MXFP8_C8,
         )
 
     def bind_kv_cache(self, kv_cache: QSAKVCache | torch.Tensor) -> None:
