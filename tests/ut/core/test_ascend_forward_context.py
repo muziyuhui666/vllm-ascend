@@ -13,16 +13,17 @@ from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.quantization.quant_type import QuantType
 
 
+def _mock_ascend_config(monkeypatch, **kwargs):
+    # Match the factory: reads within one target lifetime return the same owner.
+    config = SimpleNamespace(_mc2_token_capacity=None, **kwargs)
+    monkeypatch.setattr(afc, "get_ascend_config", lambda: config)
+    return config
+
+
 @pytest.fixture(autouse=True)
 def reset_mc2_tokens_capacity(monkeypatch):
-    monkeypatch.setattr(afc, "_mc2_tokens_capacity", None)
-    monkeypatch.setattr(afc, "_mc2_rank_tokens_capacity", None)
     monkeypatch.setattr(afc, "_reserved_mc2_mask", None)
-    monkeypatch.setattr(
-        afc,
-        "get_ascend_config",
-        lambda: SimpleNamespace(enable_prefill_mc2=False, enable_fused_mc2=0, megamoe_shared_expert_fusion=False),
-    )
+    _mock_ascend_config(monkeypatch, enable_prefill_mc2=False, enable_fused_mc2=0, megamoe_shared_expert_fusion=False)
 
 
 def _make_vllm_config(
@@ -103,11 +104,7 @@ def _patch_select_moe_comm_method_deps(
     monkeypatch.setattr(
         afc, "get_ep_group", lambda: SimpleNamespace(world_size=ep_world_size, _deepgemm_supported=deepgemm_mega_moe)
     )
-    monkeypatch.setattr(
-        afc,
-        "get_ascend_config",
-        lambda: SimpleNamespace(enable_fused_mc2=enable_fused_mc2),
-    )
+    _mock_ascend_config(monkeypatch, enable_fused_mc2=enable_fused_mc2)
 
 
 @pytest.mark.parametrize(
@@ -124,7 +121,7 @@ def test_set_mc2_mask_uses_megamoe_abi_dtype(monkeypatch, device_type, use_megam
     vllm_config = _make_vllm_config(max_num_batched_tokens=8)
     monkeypatch.setattr(afc, "is_moe_model", lambda _: True)
     monkeypatch.setattr(afc, "use_cann_megamoe", lambda _: use_megamoe)
-    monkeypatch.setattr(afc, "get_ascend_device_type", lambda: device_type)
+    monkeypatch.setattr(afc, "get_current_hardware_profile", lambda: get_hardware_profile(device_type))
     afc.set_mc2_mask(vllm_config, "cpu")
     mask = afc.get_mc2_mask()
     assert mask is not None
@@ -156,11 +153,7 @@ def test_mc2_rank_capacity_covers_pp_local_rows(monkeypatch, mega_moe, pp_size, 
 def test_megamoe_rank_capacity_frozen_before_local_draft_config(monkeypatch):
     monkeypatch.setattr(afc, "use_cann_megamoe", lambda _: True)
     monkeypatch.setattr(afc, "get_pcp_profile_num_tokens", lambda *_: 2240)
-    monkeypatch.setattr(
-        afc,
-        "get_ascend_config",
-        lambda: SimpleNamespace(enable_prefill_mc2=True, enable_fused_mc2=1),
-    )
+    _mock_ascend_config(monkeypatch, enable_prefill_mc2=True, enable_fused_mc2=1)
     target = _make_vllm_config(tensor_parallel_size=2, pipeline_parallel_size=2)
     target.parallel_config.use_sequence_parallel_moe = True
     afc.set_mc2_tokens_capacity(target, max_num_reqs=48, uniform_decode_query_len=4)
@@ -177,15 +170,27 @@ def test_non_sp_megamoe_rank_capacity_keeps_operator_limit(monkeypatch):
     assert afc.get_mc2_rank_tokens_capacity(config, 131072) == 16384
 
 
+def test_mc2_capacity_follows_target_owner_lifetime(monkeypatch):
+    monkeypatch.setattr(afc, "use_cann_megamoe", lambda _: False)
+    owner = _mock_ascend_config(monkeypatch, enable_prefill_mc2=False, enable_fused_mc2=0)
+    config = _make_vllm_config(tensor_parallel_size=2)
+    afc.set_mc2_tokens_capacity(config, 32, 4)
+    assert (afc.get_mc2_tokens_capacity(), afc.get_mc2_rank_tokens_capacity(config, 128)) == (128, 64)
+    # A distinct target gets its own budget without test-side global resets.
+    other = _mock_ascend_config(monkeypatch, enable_prefill_mc2=False, enable_fused_mc2=0)
+    assert afc.get_mc2_tokens_capacity() is None
+    afc.set_mc2_tokens_capacity(config, 8, 1)
+    assert (afc.get_mc2_tokens_capacity(), afc.get_mc2_rank_tokens_capacity(config, 8)) == (8, 4)
+    assert owner._mc2_token_capacity.tokens == 128
+    assert other._mc2_token_capacity.tokens == 8
+
+
 def test_set_mc2_tokens_capacity_with_cudagraph_uses_capture_size_and_aligns(monkeypatch):
-    monkeypatch.setattr(
-        afc,
-        "get_ascend_config",
-        lambda: SimpleNamespace(
-            enable_prefill_mc2=False,
-            enable_fused_mc2=0,
-            scheduler_config=SimpleNamespace(recompute_scheduler_enable=True),
-        ),
+    _mock_ascend_config(
+        monkeypatch,
+        enable_prefill_mc2=False,
+        enable_fused_mc2=0,
+        scheduler_config=SimpleNamespace(recompute_scheduler_enable=True),
     )
     vllm_config = _make_vllm_config(
         tensor_parallel_size=8,
@@ -200,11 +205,7 @@ def test_set_mc2_tokens_capacity_with_cudagraph_uses_capture_size_and_aligns(mon
 
 
 def test_set_mc2_tokens_capacity_prefill_mc2_uses_max_num_batched_tokens(monkeypatch):
-    monkeypatch.setattr(
-        afc,
-        "get_ascend_config",
-        lambda: SimpleNamespace(enable_prefill_mc2=True, enable_fused_mc2=0),
-    )
+    _mock_ascend_config(monkeypatch, enable_prefill_mc2=True, enable_fused_mc2=0)
     vllm_config = _make_vllm_config(tensor_parallel_size=8, max_num_batched_tokens=513)
 
     afc.set_mc2_tokens_capacity(vllm_config, max_num_reqs=16, uniform_decode_query_len=1)
@@ -257,13 +258,8 @@ def test_is_decode_only_node_false_without_kv_transfer():
 
 
 def test_is_decode_only_node_true_for_decode_bench_connector(monkeypatch):
-    monkeypatch.setattr(
-        afc,
-        "get_ascend_config",
-        lambda: SimpleNamespace(
-            enable_fused_mc2=0,
-            scheduler_config=SimpleNamespace(recompute_scheduler_enable=True),
-        ),
+    _mock_ascend_config(
+        monkeypatch, enable_fused_mc2=0, scheduler_config=SimpleNamespace(recompute_scheduler_enable=True)
     )
     vllm_config = _make_vllm_config(kv_connector="DecodeBenchConnector", kv_role="kv_both")
 
@@ -271,13 +267,8 @@ def test_is_decode_only_node_true_for_decode_bench_connector(monkeypatch):
 
 
 def test_is_decode_only_node_true_for_kv_consumer(monkeypatch):
-    monkeypatch.setattr(
-        afc,
-        "get_ascend_config",
-        lambda: SimpleNamespace(
-            enable_fused_mc2=0,
-            scheduler_config=SimpleNamespace(recompute_scheduler_enable=True),
-        ),
+    _mock_ascend_config(
+        monkeypatch, enable_fused_mc2=0, scheduler_config=SimpleNamespace(recompute_scheduler_enable=True)
     )
     vllm_config = _make_vllm_config(kv_role="kv_consumer")
 
@@ -287,13 +278,8 @@ def test_is_decode_only_node_true_for_kv_consumer(monkeypatch):
 def test_is_decode_only_node_false_without_recompute_scheduler(monkeypatch):
     # With recompute scheduling disabled, prefill runs locally on the
     # decode node, so it is not a decode-only node.
-    monkeypatch.setattr(
-        afc,
-        "get_ascend_config",
-        lambda: SimpleNamespace(
-            enable_fused_mc2=0,
-            scheduler_config=SimpleNamespace(recompute_scheduler_enable=False),
-        ),
+    _mock_ascend_config(
+        monkeypatch, enable_fused_mc2=0, scheduler_config=SimpleNamespace(recompute_scheduler_enable=False)
     )
     vllm_config = _make_vllm_config(
         kv_connector="DecodeBenchConnector",
@@ -614,7 +600,7 @@ def test_a5_draft_megamoe_uses_its_own_model_identity(monkeypatch, target_is_moe
     monkeypatch.setattr(utils, "_IS_MOE_MODEL", None)
     monkeypatch.setattr(utils, "_IS_DRAFTER_MOE_MODEL", None)
     monkeypatch.setattr(afc, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5))
-    monkeypatch.setattr(afc, "get_ascend_config", lambda: SimpleNamespace(enable_fused_mc2=1))
+    _mock_ascend_config(monkeypatch, enable_fused_mc2=1)
     monkeypatch.setattr(afc, "is_mega_moe_supported", lambda: True)
     monkeypatch.setattr(afc, "get_ep_group", lambda: SimpleNamespace(world_size=8))
 
@@ -720,9 +706,7 @@ def test_extra_ctx_lives_in_additional_kwargs_and_hides_gpu_capturing(monkeypatc
 def test_prefill_mc2_capacity_reuses_profile_budget(
     monkeypatch, tp, pcp, dcp, tokens, requests, query, method, expected, prefill_mc2
 ):
-    monkeypatch.setattr(
-        afc, "get_ascend_config", lambda: SimpleNamespace(enable_prefill_mc2=prefill_mc2, enable_fused_mc2=1)
-    )
+    _mock_ascend_config(monkeypatch, enable_prefill_mc2=prefill_mc2, enable_fused_mc2=1)
     monkeypatch.setattr(afc, "use_cann_megamoe", lambda _: True)
     config = _make_vllm_config(tensor_parallel_size=tp, max_num_batched_tokens=tokens)
     config.parallel_config.prefill_context_parallel_size = pcp
@@ -736,12 +720,8 @@ def test_prefill_mc2_capacity_reuses_profile_budget(
 @pytest.mark.parametrize("graph", [False, True])
 @pytest.mark.parametrize("mega_moe", [False, True])
 def test_decode_mc2_capacity_keeps_local_graph_and_request_budget(monkeypatch, pcp, graph, mega_moe):
-    monkeypatch.setattr(
-        afc,
-        "get_ascend_config",
-        lambda: SimpleNamespace(
-            enable_prefill_mc2=False, enable_fused_mc2=int(mega_moe), megamoe_shared_expert_fusion=False
-        ),
+    _mock_ascend_config(
+        monkeypatch, enable_prefill_mc2=False, enable_fused_mc2=int(mega_moe), megamoe_shared_expert_fusion=False
     )
     monkeypatch.setattr(afc, "use_cann_megamoe", lambda _: mega_moe)
     monkeypatch.setattr(afc, "_is_decode_only_node", lambda _: True)
@@ -767,15 +747,12 @@ def test_decode_mc2_capacity_keeps_local_graph_and_request_budget(monkeypatch, p
 @pytest.mark.parametrize("device_type", [AscendDeviceType.A3, AscendDeviceType.A5])
 @pytest.mark.parametrize("shared_fusion", [False, True])
 def test_shared_expert_megamoe_capacity_covers_decode_profiling(monkeypatch, device_type, shared_fusion):
-    monkeypatch.setattr(
-        afc,
-        "get_ascend_config",
-        lambda: SimpleNamespace(
-            enable_prefill_mc2=False,
-            enable_fused_mc2=1,
-            megamoe_shared_expert_fusion=shared_fusion,
-            scheduler_config=SimpleNamespace(recompute_scheduler_enable=True),
-        ),
+    _mock_ascend_config(
+        monkeypatch,
+        enable_prefill_mc2=False,
+        enable_fused_mc2=1,
+        megamoe_shared_expert_fusion=shared_fusion,
+        scheduler_config=SimpleNamespace(recompute_scheduler_enable=True),
     )
     monkeypatch.setattr(afc, "is_mega_moe_supported", lambda: True)
     monkeypatch.setattr(afc, "is_moe_model", lambda _: True)
@@ -797,9 +774,7 @@ def test_shared_expert_megamoe_capacity_covers_decode_profiling(monkeypatch, dev
 
 @pytest.mark.parametrize("fused,mega_moe,expected", [(0, False, 1024), (1, False, 1024), (1, True, 32768)])
 def test_prefill_mc2_capacity_keeps_per_rank_operator_limit(monkeypatch, fused, mega_moe, expected):
-    monkeypatch.setattr(
-        afc, "get_ascend_config", lambda: SimpleNamespace(enable_prefill_mc2=True, enable_fused_mc2=fused)
-    )
+    _mock_ascend_config(monkeypatch, enable_prefill_mc2=True, enable_fused_mc2=fused)
     monkeypatch.setattr(afc, "use_cann_megamoe", lambda _: mega_moe)
     config = _make_vllm_config(tensor_parallel_size=2, max_num_batched_tokens=524288)
     config.parallel_config.prefill_context_parallel_size = 8

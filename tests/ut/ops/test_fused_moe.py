@@ -4212,6 +4212,7 @@ def test_shared_dp_gate_add_reduces_partial_routed_once_before_join(monkeypatch,
 @pytest.mark.parametrize("initial_comm", [MoECommType.ALLGATHER, MoECommType.MC2])
 def test_runtime_reduction_recognizes_already_fused_shared_shards(monkeypatch, runtime_moe_all_reduce, initial_comm):
     from torch.fx.experimental.proxy_tensor import make_fx
+    from vllm.model_executor.layers.fused_moe.runner.moe_runner import register_layer_for_moe_forward_op
 
     context = runtime_moe_all_reduce
     context.moe_comm_type = initial_comm
@@ -4226,7 +4227,13 @@ def test_runtime_reduction_recognizes_already_fused_shared_shards(monkeypatch, r
             return enabled["value"]
 
     name = "test.complete_fused_shared"
-    context.no_compile_layers[name] = FusedRunner()
+    registered_runner = FusedRunner()
+    registered_runner.layer_name = name
+    config = SimpleNamespace(
+        compilation_config=SimpleNamespace(static_forward_context=context.no_compile_layers, static_all_moe_layers=[])
+    )
+    register_layer_for_moe_forward_op(config, registered_runner)
+    assert context.no_compile_layers[name] is registered_runner
     reducer = MagicMock(side_effect=lambda x: x * 2)
     monkeypatch.setattr(fused_moe_module, "tensor_model_parallel_all_reduce", reducer)
     states = torch.full((2, 4), 7.0)
@@ -4236,6 +4243,7 @@ def test_runtime_reduction_recognizes_already_fused_shared_shards(monkeypatch, r
         torch.ops.vllm.maybe_all_reduce_tensor_model_parallel(x, name)
         return x
 
+    # This is FX/custom-op runtime coverage, not ACL capture/replay evidence.
     graph = make_fx(reduce_in_place)(states)
     for comm in (MoECommType.ALLGATHER, MoECommType.MC2, MoECommType.ALLGATHER):
         context.moe_comm_type = comm

@@ -1528,7 +1528,7 @@ class TestNPUPlatform(TestBase):
                 ),
             ),
             patch("vllm_ascend.ascend_forward_context.is_mega_moe_supported", return_value=True),
-            patch("vllm_ascend.ascend_forward_context._mc2_tokens_capacity", 1024),
+            patch("vllm_ascend.ascend_forward_context.get_mc2_tokens_capacity", return_value=1024),
             patch("vllm_ascend.ascend_forward_context.get_mc2_mask", return_value=None),
             patch("vllm_ascend.ascend_forward_context.use_cann_megamoe", return_value=True),
             patch("vllm_ascend.quantization.utils.get_dynamic_mx_quant_scale_alg", return_value=0),
