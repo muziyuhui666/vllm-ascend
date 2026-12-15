@@ -83,7 +83,6 @@ _EXPECTED_CAPABILITIES = {
         HardwareCapability.MINIMAX_M3_INT8_SPARSE_ATTENTION,
         HardwareCapability.RMS_NORM_DYNAMIC_QUANT,
         HardwareCapability.CANN_MEGAMOE,
-        HardwareCapability.CANN_MEGAMOE_INT8_MASK_STORAGE,
         HardwareCapability.CANN_MEGAMOE_SHARED_EXPERT_FUSION,
         HardwareCapability.MC2_FULLMESH_V2_COMM,
         HardwareCapability.MM_REDUCE_SCATTER_BF16,

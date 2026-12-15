@@ -663,14 +663,6 @@ class ExpertOffloadConfig:
         return self
 
 
-@dataclasses.dataclass(frozen=True)
-class _MC2TokenCapacity:
-    """Target-owned token-row bounds shared by its communication resources."""
-
-    tokens: int
-    per_rank: int
-
-
 @config
 class AscendConfig:
     """Configuration Object for additional_config from vllm.configs.
@@ -935,10 +927,6 @@ class AscendConfig:
     num_head_replica: int = 1
 
     # ---- private derived state (init=False) ----
-    # Published target config owns this initialization-only resource budget.
-    # Draft construction does not publish its temporary AscendConfig; replacing
-    # or clearing the target config therefore also replaces this budget.
-    _mc2_token_capacity: _MC2TokenCapacity | None = dataclasses.field(default=None, init=False, repr=False)
     _megamoe_supported: bool = dataclasses.field(default=False, init=False, repr=False)
     _sparse_li_c8_layer_ids: set[int] = dataclasses.field(default_factory=set, init=False, repr=False)
     _sparse_li_c8_layer_names: set[str] = dataclasses.field(default_factory=set, init=False, repr=False)
@@ -2447,15 +2435,8 @@ def clear_ascend_config():
     clear_enable_sp()
 
 
-def _get_ascend_config_if_initialized() -> AscendConfig | None:
-    """Return the validated target config, or None before publication."""
-    if _ASCEND_CONFIG is None or not _is_ascend_config_initialized(_ASCEND_CONFIG):
-        return None
-    return _ASCEND_CONFIG
-
-
 def get_ascend_config():
-    config = _get_ascend_config_if_initialized()
-    if config is None:
+    global _ASCEND_CONFIG
+    if _ASCEND_CONFIG is None or not _is_ascend_config_initialized(_ASCEND_CONFIG):
         raise RuntimeError("Ascend config is not initialized. Please call init_ascend_config first.")
-    return config
+    return _ASCEND_CONFIG

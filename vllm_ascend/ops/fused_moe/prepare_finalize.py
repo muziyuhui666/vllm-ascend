@@ -377,13 +377,6 @@ class PrepareAndFinalizeWithMC2(PrepareAndFinalizeWithAll2All):
 
         if mc2_mask is not None:
             mc2_mask = self._mask_runner_padding(mc2_mask)
-            # A target can reserve INT8 storage for MegaMoE while an ordinary
-            # MC2/draft route uses the same buffer. Normalize that route once
-            # here so dispatch and combine share the BOOL operator contract.
-            if mc2_mask.dtype != torch.bool and (
-                _EXTRA_CTX.moe_comm_type is not MoECommType.FUSED_MC2 or not _EXTRA_CTX.use_mega_moe
-            ):
-                mc2_mask = mc2_mask.to(torch.bool)
 
         return MoEPrepareOutput(
             hidden_states=hidden_states,
