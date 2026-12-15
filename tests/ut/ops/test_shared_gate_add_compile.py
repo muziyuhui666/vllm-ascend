@@ -16,7 +16,7 @@ def gate_add():
 
     path = Path(__file__).resolve().parents[3] / "vllm_ascend/ops/triton/qwen4_exp/moe_gate_add.py"
     tree = ast.parse(path.read_text(encoding="utf-8"))
-    names = {"shared_expert_gate_add", "_validate_inputs", "_shared_expert_gate_add_impl"}
+    names = {"shared_expert_gate_add", "_validate_inputs"}
     nodes = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
     launches: list[tuple[Any, tuple[Any, ...]]] = []
 

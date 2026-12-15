@@ -25,7 +25,36 @@ def shared_expert_gate_add(
     must be discarded by the caller after gathering. TP-partial outputs are
     never valid inputs.
     """
-    return _shared_expert_gate_add_impl(shared, gate, routed, routed_row_offset)
+    routed_row_offset = _validate_inputs(shared, gate, routed, routed_row_offset)
+    output = torch.empty(shared.shape, dtype=shared.dtype, device=shared.device)
+    rows, width = shared.shape
+    # Empty inputs have no output elements to initialize; no kernel is needed.
+    if output.numel() == 0:
+        return output
+    # Keep gate arithmetic vector-valued even for small Decode shards.
+    # The scalar lowering can discard BF16 intermediate rounding despite
+    # enable_fp_fusion=False; the row kernel preserves both casts.
+    block_m = _GATE_ADD_ROWS_PER_TILE
+    block_n = min(_GATE_ADD_FEATURES_PER_TILE, triton.next_power_of_2(width))
+    _shared_expert_gate_add_kernel[(triton.cdiv(rows, block_m), triton.cdiv(width, block_n))](
+        shared,
+        gate,
+        routed,
+        output,
+        rows,
+        width,
+        shared.stride(0),
+        gate.stride(0),
+        routed.stride(0),
+        shared.stride(1),
+        routed.stride(1),
+        routed.shape[0],
+        routed_row_offset,
+        block_m,
+        block_n,
+        enable_fp_fusion=False,
+    )
+    return output
 
 
 @triton.jit(do_not_specialize=["rows", "routed_rows", "routed_row_offset"])
@@ -86,41 +115,3 @@ def _validate_inputs(
     if any(t.dtype != shared.dtype or t.device != shared.device for t in (gate, routed)):
         raise ValueError("Shared-expert inputs must have matching dtypes and devices")
     return routed_row_offset
-
-
-def _shared_expert_gate_add_impl(
-    shared: torch.Tensor,
-    gate: torch.Tensor,
-    routed: torch.Tensor,
-    routed_row_offset: int | None = None,
-) -> torch.Tensor:
-    routed_row_offset = _validate_inputs(shared, gate, routed, routed_row_offset)
-    output = torch.empty(shared.shape, dtype=shared.dtype, device=shared.device)
-    rows, width = shared.shape
-    # Empty inputs have no output elements to initialize; no kernel is needed.
-    if output.numel() == 0:
-        return output
-    # Keep gate arithmetic vector-valued even for small Decode shards.
-    # The scalar lowering can discard BF16 intermediate rounding despite
-    # enable_fp_fusion=False; the row kernel preserves both casts.
-    block_m = _GATE_ADD_ROWS_PER_TILE
-    block_n = min(_GATE_ADD_FEATURES_PER_TILE, triton.next_power_of_2(width))
-    _shared_expert_gate_add_kernel[(triton.cdiv(rows, block_m), triton.cdiv(width, block_n))](
-        shared,
-        gate,
-        routed,
-        output,
-        rows,
-        width,
-        shared.stride(0),
-        gate.stride(0),
-        routed.stride(0),
-        shared.stride(1),
-        routed.stride(1),
-        routed.shape[0],
-        routed_row_offset,
-        block_m,
-        block_n,
-        enable_fp_fusion=False,
-    )
-    return output
