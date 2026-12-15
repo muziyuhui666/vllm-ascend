@@ -21,7 +21,7 @@ def _load_hc_functions(names, scope):
     assert {node.name for node in functions} == names
     for node in functions:
         node.decorator_list.clear()
-    exec(compile(ast.Module(body=functions, type_ignores=[]), str(path), "exec"), scope)
+    exec(compile(ast.Module(body=list[ast.stmt](functions), type_ignores=[]), str(path), "exec"), scope)
 
 
 class Pointer:
