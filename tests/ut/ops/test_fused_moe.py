@@ -4221,6 +4221,7 @@ def test_runtime_reduction_recognizes_already_fused_shared_shards(monkeypatch, r
     runner = SimpleNamespace(moe_config=SimpleNamespace(is_sequence_parallel=False))
 
     class FusedRunner:
+        layer_name: str
         moe_config = runner.moe_config
 
         @property
