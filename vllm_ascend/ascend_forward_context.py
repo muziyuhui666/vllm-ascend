@@ -11,9 +11,9 @@ from vllm.forward_context import BatchDescriptor, get_forward_context, set_forwa
 from vllm.logger import logger
 
 from vllm_ascend.ascend_config import (
-    MC2TokenCapacity,
+    _get_ascend_config_if_initialized,
+    _MC2TokenCapacity,
     get_ascend_config,
-    get_ascend_config_if_initialized,
     is_deepgemm_mega_moe_requested,
     is_mega_moe_supported,
 )
@@ -336,13 +336,13 @@ def set_mc2_tokens_capacity(vllm_config, max_num_reqs, uniform_decode_query_len)
     else:
         num_tokens_per_tp_rank = min(num_tokens_per_tp_rank, _MC2_TOKENS_PER_RANK_LIMIT)
     capacity = num_tokens_per_tp_rank * tp_size
-    ascend_config._mc2_token_capacity = MC2TokenCapacity(
+    ascend_config._mc2_token_capacity = _MC2TokenCapacity(
         tokens=capacity, per_rank=get_mc2_rank_tokens_capacity(vllm_config, capacity)
     )
 
 
 def get_mc2_tokens_capacity():
-    capacity = getattr(get_ascend_config_if_initialized(), "_mc2_token_capacity", None)
+    capacity = getattr(_get_ascend_config_if_initialized(), "_mc2_token_capacity", None)
     return None if capacity is None else capacity.tokens
 
 

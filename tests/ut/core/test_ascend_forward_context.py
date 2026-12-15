@@ -17,7 +17,7 @@ def _mock_ascend_config(monkeypatch, **kwargs):
     # Match the factory: reads within one target lifetime return the same owner.
     config = SimpleNamespace(_mc2_token_capacity=None, **kwargs)
     monkeypatch.setattr(afc, "get_ascend_config", lambda: config)
-    monkeypatch.setattr(afc, "get_ascend_config_if_initialized", lambda: afc.get_ascend_config())
+    monkeypatch.setattr(afc, "_get_ascend_config_if_initialized", lambda: afc.get_ascend_config())
     return config
 
 
@@ -134,7 +134,7 @@ def test_mc2_capacity_before_config_initialization(monkeypatch):
     import vllm_ascend.ascend_config as config_module
 
     monkeypatch.setattr(config_module, "_ASCEND_CONFIG", None)
-    monkeypatch.setattr(afc, "get_ascend_config_if_initialized", config_module.get_ascend_config_if_initialized)
+    monkeypatch.setattr(afc, "_get_ascend_config_if_initialized", config_module._get_ascend_config_if_initialized)
     assert afc.get_mc2_tokens_capacity() is None
     assert afc.get_standard_mc2_capacity(2) is None
     with pytest.raises(RuntimeError, match="Ascend config is not initialized"):

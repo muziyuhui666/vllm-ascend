@@ -42,7 +42,6 @@ from vllm_ascend.ascend_config import (
     EplbConfig,
     FinegrainedTPConfig,
     KVPPConfig,
-    MC2TokenCapacity,
     QuantizedAllReduceConfig,
     RejectionSamplerConfig,
     RlConfig,
@@ -50,6 +49,7 @@ from vllm_ascend.ascend_config import (
     SharedEngramConfig,
     ShortRequestFirstConfig,
     SparseKVOffloadConfig,
+    _MC2TokenCapacity,
     clear_ascend_config,
     draft_config_context,
     get_ascend_config,
@@ -1073,7 +1073,7 @@ class TestAscendConfig(TestBase):
         test_vllm_config = VllmConfig()
         ascend_config = init_ascend_config(test_vllm_config)
         self.assertEqual(get_ascend_config(), ascend_config)
-        budget = MC2TokenCapacity(tokens=2240, per_rank=2240)
+        budget = _MC2TokenCapacity(tokens=2240, per_rank=2240)
         ascend_config._mc2_token_capacity = budget
         with draft_config_context():
             draft = init_ascend_config(VllmConfig())
