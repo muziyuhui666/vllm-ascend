@@ -13,6 +13,7 @@ from vllm.logger import logger
 from vllm_ascend.ascend_config import (
     MC2TokenCapacity,
     get_ascend_config,
+    get_ascend_config_if_initialized,
     is_deepgemm_mega_moe_requested,
     is_mega_moe_supported,
 )
@@ -341,7 +342,7 @@ def set_mc2_tokens_capacity(vllm_config, max_num_reqs, uniform_decode_query_len)
 
 
 def get_mc2_tokens_capacity():
-    capacity = getattr(get_ascend_config(), "_mc2_token_capacity", None)
+    capacity = getattr(get_ascend_config_if_initialized(), "_mc2_token_capacity", None)
     return None if capacity is None else capacity.tokens
 
 

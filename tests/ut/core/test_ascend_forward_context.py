@@ -17,6 +17,7 @@ def _mock_ascend_config(monkeypatch, **kwargs):
     # Match the factory: reads within one target lifetime return the same owner.
     config = SimpleNamespace(_mc2_token_capacity=None, **kwargs)
     monkeypatch.setattr(afc, "get_ascend_config", lambda: config)
+    monkeypatch.setattr(afc, "get_ascend_config_if_initialized", lambda: afc.get_ascend_config())
     return config
 
 
@@ -127,6 +128,17 @@ def test_set_mc2_mask_uses_megamoe_abi_dtype(monkeypatch, device_type, use_megam
     assert mask is not None
     assert mask.dtype == expected_dtype
     assert mask.shape == (8,)
+
+
+def test_mc2_capacity_before_config_initialization(monkeypatch):
+    import vllm_ascend.ascend_config as config_module
+
+    monkeypatch.setattr(config_module, "_ASCEND_CONFIG", None)
+    monkeypatch.setattr(afc, "get_ascend_config_if_initialized", config_module.get_ascend_config_if_initialized)
+    assert afc.get_mc2_tokens_capacity() is None
+    assert afc.get_standard_mc2_capacity(2) is None
+    with pytest.raises(RuntimeError, match="Ascend config is not initialized"):
+        config_module.get_ascend_config()
 
 
 def test_set_mc2_tokens_capacity_without_cudagraph_aligns_per_tp_rank():

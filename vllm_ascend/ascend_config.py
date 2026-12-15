@@ -2447,8 +2447,15 @@ def clear_ascend_config():
     clear_enable_sp()
 
 
-def get_ascend_config():
-    global _ASCEND_CONFIG
+def get_ascend_config_if_initialized() -> AscendConfig | None:
+    """Return the validated target config, or None before publication."""
     if _ASCEND_CONFIG is None or not _is_ascend_config_initialized(_ASCEND_CONFIG):
-        raise RuntimeError("Ascend config is not initialized. Please call init_ascend_config first.")
+        return None
     return _ASCEND_CONFIG
+
+
+def get_ascend_config():
+    config = get_ascend_config_if_initialized()
+    if config is None:
+        raise RuntimeError("Ascend config is not initialized. Please call init_ascend_config first.")
+    return config
