@@ -25,7 +25,7 @@ from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe import FusedMoEConfig
 from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
 
-from vllm_ascend.ascend_config import get_ascend_config, is_deepgemm_mega_moe_requested, is_mega_moe_supported
+from vllm_ascend.ascend_config import get_ascend_config, get_mega_moe_backend, is_deepgemm_mega_moe_requested, is_mega_moe_supported
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
@@ -314,6 +314,16 @@ class DeepGemmFusedMC2CommImpl(MC2CommImpl):
         )
 
 
+def _activate_acl_device(device: int) -> tuple[int, int]:
+    """Force the current ACL thread onto ``device`` and return its state."""
+    import acl
+
+    status = acl.rt.set_device(device)
+    if status != 0:
+        raise RuntimeError(f"acl.rt.set_device({device}) failed with status={status}")
+    return acl.rt.get_device()
+
+
 class FusedMC2CommImpl(MC2CommImpl):
     """This implementation is for the scenarios listed below:
     1. `enable_expert_parallel=True`.
@@ -330,32 +340,44 @@ class FusedMC2CommImpl(MC2CommImpl):
         super().__init__(moe_config)
         self._mega_moe_hccl_state_stale = False
         self.enable_fused_mc2 = get_ascend_config().enable_fused_mc2
+        self.mega_moe_backend = get_mega_moe_backend() if is_mega_moe_supported() else None
         if self.enable_fused_mc2 == 1 and is_mega_moe_supported():
             self.mega_moe_symm_buffer = None
-            self.get_symm_buffer_for_mega_moe, self.mega_moe = moe_utils.load_cann_mega_moe_ops()
-            # TODO(ZT-AIA): Different CANN versions accept a different set of
-            # shared-expert kwargs, so snapshot the installed signature and drop
-            # the unsupported ones at call time. Remove this ABI filter (and
-            # _mega_moe_supported_kwargs) once every supported CANN build
-            # exposes these knobs (expected by end of November 2026).
-            # Newer CANN adds shared-expert ABI knobs (shared_expert_quant_out_dtype,
-            # shared_weight1_type/shared_weight2_type) that older operator builds
-            # reject outright. Snapshot the accepted kwarg names once so the
-            # forward path can filter the shared-expert payload per ABI.
-            import inspect as _inspect
+            if self.mega_moe_backend == "deepep":
+                if get_ascend_config().megamoe_shared_expert_fusion:
+                    raise NotImplementedError(
+                        "deep_ep_experimental.megamoe integration currently supports "
+                        "enable_fused_mc2=2 only; shared-expert fusion mode 3 is not enabled."
+                    )
+                self.get_symm_buffer_for_mega_moe, self.mega_moe, _ = moe_utils.load_deepep_mega_moe_ops()
+                self._mega_moe_supported_kwargs = frozenset()
+                self.mega_moe_activation_kwargs = {}
+                logger.info("Using deep_ep_experimental.megamoe as the MegaMoE backend.")
+            else:
+                self.get_symm_buffer_for_mega_moe, self.mega_moe = moe_utils.load_cann_mega_moe_ops()
+                # TODO(ZT-AIA): Different CANN versions accept a different set of
+                # shared-expert kwargs, so snapshot the installed signature and drop
+                # the unsupported ones at call time. Remove this ABI filter (and
+                # _mega_moe_supported_kwargs) once every supported CANN build
+                # exposes these knobs (expected by end of November 2026).
+                # Newer CANN adds shared-expert ABI knobs (shared_expert_quant_out_dtype,
+                # shared_weight1_type/shared_weight2_type) that older operator builds
+                # reject outright. Snapshot the accepted kwarg names once so the
+                # forward path can filter the shared-expert payload per ABI.
+                import inspect as _inspect
 
-            self._mega_moe_supported_kwargs = frozenset(_inspect.signature(self.mega_moe).parameters)
-            # Resolve the Python ABI once, before the first collective/capture.
-            # The activation and its scalar parameters belong to FusedMoEConfig.
-            self.mega_moe_activation_kwargs = moe_utils.select_mega_moe_activation_kwargs(
-                self.mega_moe,
-                activation=moe_config.activation,
-                activation_clamp=moe_config.swiglu_limit if (moe_config.swiglu_limit or 0.0) > 0 else None,
-                swiglu_alpha=1.0 if moe_config.swiglu_alpha is None else moe_config.swiglu_alpha,
-                swiglu_beta=0.0 if moe_config.swiglu_beta is None else moe_config.swiglu_beta,
-                situ_beta=moe_config.activation_situ_beta,
-                situ_linear_beta=moe_config.activation_situ_linear_beta,
-            )
+                self._mega_moe_supported_kwargs = frozenset(_inspect.signature(self.mega_moe).parameters)
+                # Resolve the Python ABI once, before the first collective/capture.
+                # The activation and its scalar parameters belong to FusedMoEConfig.
+                self.mega_moe_activation_kwargs = moe_utils.select_mega_moe_activation_kwargs(
+                    self.mega_moe,
+                    activation=moe_config.activation,
+                    activation_clamp=moe_config.swiglu_limit if (moe_config.swiglu_limit or 0.0) > 0 else None,
+                    swiglu_alpha=1.0 if moe_config.swiglu_alpha is None else moe_config.swiglu_alpha,
+                    swiglu_beta=0.0 if moe_config.swiglu_beta is None else moe_config.swiglu_beta,
+                    situ_beta=moe_config.activation_situ_beta,
+                    situ_linear_beta=moe_config.activation_situ_linear_beta,
+                )
         if self.enable_fused_mc2 == 1:
             self.expert_token_nums = torch.zeros([self.moe_config.num_local_experts], dtype=torch.int32, device="npu")
         else:
@@ -364,6 +386,14 @@ class FusedMC2CommImpl(MC2CommImpl):
         self.swiglu_limit = 0.0 if moe_config.swiglu_limit is None else moe_config.swiglu_limit
         self.swiglu_alpha = 1.0 if moe_config.swiglu_alpha is None else moe_config.swiglu_alpha
         self.swiglu_beta = 0.0 if moe_config.swiglu_beta is None else moe_config.swiglu_beta
+
+        if self.enable_fused_mc2 == 1 and self.mega_moe_backend == "deepep":
+            # DeepEP initializes an ACL SHMEM runtime. Do this while the model
+            # is being constructed, before the first MoE call enters the
+            # TorchDynamo/ACL graph executor. Initializing from inside that
+            # executor makes aclshmemx_init_attr fail even when the worker's
+            # current NPU device is correct.
+            self.mega_moe_symm_buffer = self._init_mega_moe_symm_buffer(is_decode_only_node=False)
 
     def pad_and_split_input_ids(self, input_ids):
         return self.prepare_finalize.pad_and_split_input_ids(input_ids)  # type: ignore[attr-defined]
@@ -378,6 +408,12 @@ class FusedMC2CommImpl(MC2CommImpl):
         """Invalidate the MegaMoe context before its MC2 group is destroyed."""
         symm_buffer = getattr(self, "mega_moe_symm_buffer", None)
         if symm_buffer is None:
+            return True
+
+        if getattr(self, "mega_moe_backend", "cann") == "deepep":
+            symm_buffer.destroy()
+            self.mega_moe_symm_buffer = None
+            self._mega_moe_hccl_state_stale = False
             return True
 
         if getattr(self, "_shared_mega_moe_buffer", None) is not None:
@@ -449,13 +485,59 @@ class FusedMC2CommImpl(MC2CommImpl):
         rank_mask_enabled = self.token_dispatcher.fault_tolerance_enabled and not is_950()
         if rank_mask_enabled and mc2_group.ranks != get_ep_group().ranks:
             raise ValueError("[FT] MegaMoe requires the EP and MC2 groups to have identical rank order.")
-        buffer = self.get_symm_buffer_for_mega_moe(
-            mc2_group.device_group,
-            params.pop("num_experts"),
-            params.pop("num_max_tokens_per_rank"),
-            params.pop("num_topk"),
-            **params,
-        )
+        if getattr(self, "mega_moe_backend", "cann") == "deepep":
+            # DeepEP's SHMEM runtime queries the current ACL device while its
+            # native SymmBuffer is being constructed.  Model initialization can
+            # run long after the worker's initial set_device(), so re-activate
+            # the device context on this thread immediately before entering the
+            # native runtime.  Without this, aclrtGetDevice() can report -1 and
+            # HYBM import fails even though torch tracks the intended device.
+            current_device = torch.npu.current_device()
+            torch.npu.set_device(current_device)
+            torch.npu.current_stream()
+            # DeepEP only uses this group for rank/configuration exchange; its
+            # data plane is the native SHMEM runtime. Prefer the matching Gloo
+            # group so initialization is independent of vLLM's already-active
+            # HCCL/MC2 communicators. Standalone ProcessGroup callers and older
+            # group coordinators fall back to the device group.
+            cpu_group = getattr(mc2_group, "cpu_group", None)
+            control_group = (
+                cpu_group if isinstance(cpu_group, torch.distributed.ProcessGroup) else mc2_group.device_group
+            )
+            control_backend = "gloo" if control_group is cpu_group else "device"
+            acl_device, acl_status = (
+                _activate_acl_device(current_device)
+                if isinstance(control_group, torch.distributed.ProcessGroup)
+                else (current_device, 0)
+            )
+            logger.info(
+                "Initializing DeepEP MegaMoE SymmBuffer on NPU device %d: world_size=%d, "
+                "control_backend=%s, acl_device=%d, acl_status=%d.",
+                current_device,
+                torch.distributed.get_world_size(group=control_group),
+                control_backend,
+                acl_device,
+                acl_status,
+            )
+            buffer = self.get_symm_buffer_for_mega_moe(
+                control_group,
+                params["num_experts"],
+                params["num_max_tokens_per_rank"],
+                params["num_topk"],
+                params["hidden"],
+                params["intermediate_hidden"],
+                mma_type="fp8xfp4",
+                activation="swiglu",
+                ranks_per_node=torch.distributed.get_world_size(group=control_group),
+            )
+        else:
+            buffer = self.get_symm_buffer_for_mega_moe(
+                mc2_group.device_group,
+                params.pop("num_experts"),
+                params.pop("num_max_tokens_per_rank"),
+                params.pop("num_topk"),
+                **params,
+            )
         if rank_mask_enabled:
             try:
                 get_ep_all2all_manager().bind_mega_moe_buffer(buffer)
@@ -715,6 +797,29 @@ class FusedMC2CommImpl(MC2CommImpl):
         # return value, so there is nothing to keep on the instance.
         return out, expert_tokens
 
+    def _apply_deepep_mega_moe(self, fused_experts_input: MoEFusedExpertsInput, weights):
+        num_tokens = fused_experts_input.hidden_states.shape[0]
+        num_max_tokens = self.token_dispatcher.max_num_tokens_per_rank
+        if num_tokens > num_max_tokens:
+            raise ValueError(
+                f"MegaMoE received {num_tokens} tokens per rank, but its symmetric buffer "
+                f"was allocated for at most {num_max_tokens}. Increase max_num_batched_tokens "
+                "or disable fused MC2."
+            )
+        if weights.shared_w1 is not None:
+            raise NotImplementedError("DeepEP MegaMoE shared-expert fusion is not enabled in this integration.")
+        if self.mega_moe_symm_buffer is None:
+            self.mega_moe_symm_buffer = self._init_mega_moe_symm_buffer(is_decode_only_node=False)
+        return self.mega_moe(
+            fused_experts_input.hidden_states,
+            fused_experts_input.topk_ids.to(torch.int32),
+            fused_experts_input.topk_weights.to(torch.float32),
+            weights.w1,
+            weights.w2,
+            self.mega_moe_symm_buffer,
+        )
+
+
     def fused_experts(
         self,
         fused_experts_input: MoEFusedExpertsInput,
@@ -734,9 +839,12 @@ class FusedMC2CommImpl(MC2CommImpl):
         expert_tokens = None
         if self.enable_fused_mc2 == 1:
             if _EXTRA_CTX.use_mega_moe:
-                out, expert_tokens = self._apply_cann_mega_moe(
-                    fused_experts_input, weights, is_decode_only_node=_EXTRA_CTX.is_decode_only_node
-                )
+                if self.mega_moe_backend == "deepep":
+                    out, expert_tokens = self._apply_deepep_mega_moe(fused_experts_input, weights)
+                else:
+                    out, expert_tokens = self._apply_cann_mega_moe(
+                        fused_experts_input, weights, is_decode_only_node=_EXTRA_CTX.is_decode_only_node
+                    )
             else:
                 assert not (weights.w1_scale_bias is None or weights.w2_scale_bias is None), (
                     "w1_scale_bias and w2_scale_bias cannot be None when enable_fused_mc2=1."

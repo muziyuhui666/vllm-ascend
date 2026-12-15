@@ -76,6 +76,21 @@ def is_deepgemm_mega_moe_requested(vllm_config: VllmConfig | None = None) -> boo
     return getattr(kernel_config, "moe_backend", None) == "deep_gemm_mega_moe"
 
 
+def get_mega_moe_backend() -> str:
+    backend = os.getenv("VLLM_ASCEND_MEGAMOE_BACKEND", "cann").strip().lower()
+    if backend not in ("cann", "deepep"):
+        raise ValueError("Expected VLLM_ASCEND_MEGAMOE_BACKEND=cann or deepep")
+    return backend
+
+
+def _has_mega_moe_provider() -> bool:
+    if get_mega_moe_backend() == "deepep":
+        if importlib.util.find_spec("deep_ep_experimental.megamoe") is None:
+            raise ImportError("Requested deep_ep_experimental.megamoe is unavailable")
+        return True
+    return importlib.util.find_spec("cann_ops_transformer") is not None
+
+
 def is_mega_moe_supported() -> bool:
     """Whether the megamoe op is available at runtime.
 
@@ -86,7 +101,7 @@ def is_mega_moe_supported() -> bool:
     """
     global _MEGA_MOE_SUPPORTED
     if _MEGA_MOE_SUPPORTED is None:
-        _MEGA_MOE_SUPPORTED = importlib.util.find_spec("cann_ops_transformer") is not None
+        _MEGA_MOE_SUPPORTED = _has_mega_moe_provider()
     return _MEGA_MOE_SUPPORTED
 
 
@@ -935,7 +950,7 @@ class AscendConfig:
             # =2: MegaMoe with the shared expert kept separate; =3: MegaMoe
             # with the shared expert fused into the operator.
             self.megamoe_shared_expert_fusion = self.enable_fused_mc2 == 3
-            self._megamoe_supported = importlib.util.find_spec("cann_ops_transformer") is not None
+            self._megamoe_supported = _has_mega_moe_provider()
             self.enable_fused_mc2 = 1
         else:
             raise ValueError(
