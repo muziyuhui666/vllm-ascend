@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Trace the production shard wrapper/registration using real CPU FakeTensors."""
+"""Check direct-launch metadata and empty-input behavior without an NPU kernel."""
 
 import ast
 from pathlib import Path
@@ -11,38 +11,35 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 
 @pytest.fixture(scope="module")
 def gate_add():
-    from vllm.utils.torch_utils import direct_register_custom_op
+    from types import SimpleNamespace
+    from typing import Any
 
     path = Path(__file__).resolve().parents[3] / "vllm_ascend/ops/triton/qwen4_exp/moe_gate_add.py"
     tree = ast.parse(path.read_text(encoding="utf-8"))
-    names = {
-        "shared_expert_gate_add",
-        "_validate_inputs",
-        "_shared_expert_gate_add_impl",
-        "_shared_expert_gate_add_fake",
-    }
+    names = {"shared_expert_gate_add", "_validate_inputs", "_shared_expert_gate_add_impl"}
     nodes = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
-    registration = next(
-        node
-        for node in tree.body
-        if isinstance(node, ast.Expr)
-        and isinstance(node.value, ast.Call)
-        and any(
-            isinstance(keyword.value, ast.Constant) and keyword.value.value == "ascend_shared_expert_gate_add"
-            for keyword in node.value.keywords
-        )
-    )
-    # Keep registration scoped to this fixture, including its real fake/backend
-    # bindings. The production wrapper still dispatches to the vllm namespace.
-    library = torch.library.Library("vllm", "FRAGMENT")
+    launches: list[tuple[Any, tuple[Any, ...]]] = []
 
-    def register(**kwargs):
-        direct_register_custom_op(**kwargs, target_lib=library)
+    class Kernel:
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                launches.append((grid, args))
 
-    scope = {"torch": torch, "direct_register_custom_op": register}
-    exec(compile(ast.Module(body=nodes + [registration], type_ignores=[]), str(path), "exec"), scope)
-    yield scope["shared_expert_gate_add"]
-    library._destroy()
+            return launch
+
+    scope: dict[str, Any] = {
+        "torch": torch,
+        "triton": SimpleNamespace(
+            cdiv=lambda a, b: (a + b - 1) // b, next_power_of_2=lambda x: 1 << (x - 1).bit_length()
+        ),
+        "_shared_expert_gate_add_kernel": Kernel(),
+        "_GATE_ADD_ROWS_PER_TILE": 8,
+        "_GATE_ADD_FEATURES_PER_TILE": 512,
+    }
+    exec(compile(ast.Module(body=list[ast.stmt](nodes), type_ignores=[]), str(path), "exec"), scope)
+    function = scope["shared_expert_gate_add"]
+    function.launches = launches
+    return function
 
 
 @pytest.mark.parametrize(
@@ -61,27 +58,20 @@ def test_fake_preserves_output_contract(gate_add, rows, width, offset, dtype):
         assert result is not shared and result is not routed
 
 
-@pytest.mark.parametrize("offset", [None, 3])
-def test_fullgraph_contains_registered_op(gate_add, offset):
-    graphs = []
-
-    def backend(graph, inputs):
-        graphs.append(graph)
-        return graph.forward
-
-    compiled = torch.compile(gate_add, backend=backend, fullgraph=True)
-    with FakeTensorMode():
-        shared = torch.empty((17, 129), dtype=torch.bfloat16)
-        result = compiled(
-            shared,
-            torch.empty((17, 1), dtype=shared.dtype),
-            torch.empty((17 + (offset or 0), 129), dtype=shared.dtype),
-            offset,
-        )
-        assert result.shape == shared.shape
-    assert len(graphs) == 1
-    targets = [node.target for node in graphs[0].graph.nodes if node.op == "call_function"]
-    assert torch.ops.vllm.ascend_shared_expert_gate_add in targets
+@pytest.mark.parametrize("rows,width", [(0, 129), (3, 0), (1, 127), (17, 513)])
+def test_strided_launch_and_empty_input_contract(gate_add, rows, width):
+    gate_add.launches.clear()
+    shared = torch.empty((rows, width * 2))[:, ::2]
+    routed = torch.empty((rows + 2, width * 3))[:, ::3]
+    gate = torch.empty((rows * 2,))[::2]
+    result = gate_add(shared, gate, routed, 2)
+    assert result.shape == shared.shape
+    if rows == 0 or width == 0:
+        assert not gate_add.launches
+    else:
+        assert len(gate_add.launches) == 1
+        args = gate_add.launches[0][1]
+        assert args[9:11] == (shared.stride(1), routed.stride(1))
 
 
 def test_shard_rejects_negative_offset(gate_add):

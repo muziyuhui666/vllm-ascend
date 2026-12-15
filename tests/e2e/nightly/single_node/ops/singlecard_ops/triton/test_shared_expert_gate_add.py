@@ -161,7 +161,7 @@ def test_variable_rows_reuse_compiled_kernel(sharded):
 
 
 @torch.inference_mode()
-def test_shard_registered_op_fullgraph_npu():
+def test_shard_direct_triton_fullgraph_npu():
     graphs = []
 
     def backend(graph, inputs):
@@ -175,8 +175,15 @@ def test_shard_registered_op_fullgraph_npu():
     actual = compiled(shared, gate, routed, 3)
     expected = torch.sigmoid(gate) * shared + routed[3:]
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-    assert any(
-        node.op == "call_function" and node.target == torch.ops.vllm.ascend_shared_expert_gate_add
-        for graph in graphs
-        for node in graph.graph.nodes
-    )
+    assert graphs, "Direct Triton path must compile without a graph break"
+
+
+@pytest.mark.parametrize("rows,width", [(0, 129), (3, 0), (1, 127), (17, 513)])
+@torch.inference_mode()
+def test_strided_features_and_vector_gate(rows, width):
+    shared = torch.randn(rows, width * 2, device="npu", dtype=torch.bfloat16)[:, ::2]
+    routed = torch.randn(rows + 2, width * 3, device="npu", dtype=shared.dtype)[:, ::3]
+    gate = torch.randn(rows * 2, device="npu", dtype=shared.dtype)[::2]
+    actual = shared_expert_gate_add(shared, gate, routed, 2)
+    expected = torch.sigmoid(gate[:, None]) * shared + routed[2:]
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
