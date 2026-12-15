@@ -15,6 +15,7 @@
 # This file is a part of the vllm-ascend project.
 from __future__ import annotations
 
+import os
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import cast
@@ -324,6 +325,35 @@ def _activate_acl_device(device: int) -> tuple[int, int]:
     return acl.rt.get_device()
 
 
+def _deepep_safe_forward(op, x, ids, scores, w1, w2, buffer, minimum):
+    """Keep fd545a7 off the small-batch specialization when explicitly requested."""
+    n = x.shape[0]
+    if n >= minimum:
+        return op(x, ids, scores, w1, w2, buffer)
+    if minimum > buffer.num_max_tokens_per_rank:
+        raise ValueError("DeepEP safe batch exceeds symmetric buffer capacity")
+    extra = minimum - n
+    world = buffer.group.size()
+    experts = buffer.num_experts
+    local = experts // world
+    routes = extra * ids.shape[1]
+    # Same BS on all EP ranks. Distribute zero-weight routes round-robin.
+    dummy = torch.arange(routes, device=ids.device, dtype=ids.dtype).view(extra, -1) % experts
+    result, counts = op(
+        torch.nn.functional.pad(x, (0, 0, 0, extra)),
+        torch.cat((ids, dummy)),
+        torch.nn.functional.pad(scores, (0, 0, 0, extra)),
+        w1, w2, buffer,
+    )
+    # Remove padding from per-local-expert statistics as well as token outputs.
+    start = buffer.group.rank() * local
+    remainder = max(0, min(local, routes % experts - start))
+    counts = counts - world * (routes // experts)
+    if remainder:
+        counts[:remainder] -= world
+    return result[:n], counts
+
+
 class FusedMC2CommImpl(MC2CommImpl):
     """This implementation is for the scenarios listed below:
     1. `enable_expert_parallel=True`.
@@ -350,6 +380,7 @@ class FusedMC2CommImpl(MC2CommImpl):
                         "enable_fused_mc2=2 only; shared-expert fusion mode 3 is not enabled."
                     )
                 self.get_symm_buffer_for_mega_moe, self.mega_moe, _ = moe_utils.load_deepep_mega_moe_ops()
+                self._deepep_minimum = 257 if os.getenv("VLLM_ASCEND_DEEPEP_AVOID_SMALL_BATCH") == "1" else 0
                 self._mega_moe_supported_kwargs = frozenset()
                 self.mega_moe_activation_kwargs = {}
                 logger.info("Using deep_ep_experimental.megamoe as the MegaMoE backend.")
@@ -819,15 +850,16 @@ class FusedMC2CommImpl(MC2CommImpl):
             raise NotImplementedError("DeepEP MegaMoE shared-expert fusion is not enabled in this integration.")
         if self.mega_moe_symm_buffer is None:
             self.mega_moe_symm_buffer = self._init_mega_moe_symm_buffer(is_decode_only_node=False)
-        return self.mega_moe(
+        return _deepep_safe_forward(
+            self.mega_moe,
             fused_experts_input.hidden_states,
             fused_experts_input.topk_ids.to(torch.int32),
             fused_experts_input.topk_weights.to(torch.float32),
             weights.w1,
             weights.w2,
             self.mega_moe_symm_buffer,
+            self._deepep_minimum,
         )
-
 
     def fused_experts(
         self,

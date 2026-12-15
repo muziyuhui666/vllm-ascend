@@ -120,3 +120,25 @@ def test_deepep_reuses_only_compatible_runtime(monkeypatch, change):
             init(method, is_decode_only_node=False)
     else:
         assert init(method, is_decode_only_node=False) is buffer
+
+
+@pytest.mark.parametrize("tokens", [1, 2, 64, 256, 257, 490])
+@pytest.mark.parametrize("rank", range(4))
+def test_deepep_padding_preserves_routes_and_counts(tokens, rank):
+    group = SimpleNamespace(size=lambda: 4, rank=lambda: rank)
+    buf = SimpleNamespace(num_experts=512, group=group, num_max_tokens_per_rank=2048)
+    ids = torch.arange(tokens * 10, dtype=torch.int32).reshape(tokens, 10) % 512
+    x = torch.ones(tokens, 16)
+    scores = torch.ones(tokens, 10)
+    local = slice(rank * 128, (rank + 1) * 128)
+
+    def op(rows, indices, weights, *args):
+        assert len(rows) == max(257, tokens)
+        assert torch.equal(indices[:tokens], ids)
+        assert not weights[tokens:].any()
+        counts = torch.bincount(indices.flatten().long(), minlength=512)[local] * 4
+        return rows, counts
+
+    result, counts = comm._deepep_safe_forward(op, x, ids, scores, None, None, buf, 257)
+    assert torch.equal(result, x)
+    assert torch.equal(counts, torch.bincount(ids.flatten().long(), minlength=512)[local] * 4)
