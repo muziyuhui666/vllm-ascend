@@ -467,6 +467,24 @@ class TestAscendW4A8MXFP4MoEMethod(TestBase):
                 self.scheme.process_weights_after_loading(layer)
                 self.assertEqual(self.mock_nz_npu.npu_format_cast.call_count, 2 * self.num_experts)
 
+    def test_mc2_views_follow_slot_replacement_and_inplace_updates(self):
+        layer = torch.nn.Module()
+        layer.scales = [torch.zeros(8, dtype=torch.uint8) for _ in range(2)]
+
+        def read():
+            return self.scheme._megamoe_views(layer, "scales", torch.float8_e8m0fnu)
+
+        first = read()
+        layer.scales[0].fill_(127)
+        self.assertIs(first, read())
+        self.assertTrue((first[0].view(torch.uint8) == 127).all())
+        layer.scales[1] = torch.full_like(layer.scales[1], 9)
+        second = read()
+        self.assertIsNot(first, second)
+        self.assertEqual(second[1].data_ptr(), layer.scales[1].data_ptr())
+        layer.scales[0].data = torch.full_like(layer.scales[0], 3)
+        self.assertEqual(read()[0].data_ptr(), layer.scales[0].data_ptr())
+
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.get_current_vllm_config")
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.use_cann_megamoe", return_value=False)
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.torch_npu")
