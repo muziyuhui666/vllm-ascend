@@ -95,3 +95,28 @@ def test_local_prepare_preserves_an_empty_rank(monkeypatch):
     assert prepared.hidden_states is tokens and prepared.router_logits is logits
     assert local.pad_and_split_input_ids(ids) is ids
     assert local.finalize(tokens, False) is tokens
+
+
+@pytest.mark.parametrize("change", [None, "hidden", "group"])
+def test_deepep_reuses_only_compatible_runtime(monkeypatch, change):
+    group = object()
+    params = dict(num_experts=16, num_max_tokens_per_rank=256, num_topk=2, hidden=1024, intermediate_hidden=512)
+    buffer = SimpleNamespace(group=group, **params)
+    if change:
+        setattr(buffer, change, object())
+    previous = SimpleNamespace(mega_moe_backend="deepep", mega_moe_symm_buffer=buffer)
+    monkeypatch.setattr(comm, "get_moe_comm_method", lambda *_: previous)
+    monkeypatch.setattr(comm, "get_mc2_group", lambda: SimpleNamespace(device_group=group))
+    monkeypatch.setattr(torch, "npu", Mock(), raising=False)
+    method = SimpleNamespace(
+        mega_moe_backend="deepep",
+        moe_config=object(),
+        mega_moe_buffer_params=lambda *_: params,
+        token_dispatcher=SimpleNamespace(fault_tolerance_enabled=False),
+    )
+    init = comm.FusedMC2CommImpl._init_mega_moe_symm_buffer
+    if change:
+        with pytest.raises(ValueError, match="symmetric buffer shape"):
+            init(method, is_decode_only_node=False)
+    else:
+        assert init(method, is_decode_only_node=False) is buffer

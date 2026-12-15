@@ -504,6 +504,15 @@ class FusedMC2CommImpl(MC2CommImpl):
             control_group = (
                 cpu_group if isinstance(cpu_group, torch.distributed.ProcessGroup) else mc2_group.device_group
             )
+            # Registration runs per layer, but SHMEM permits one live runtime per rank.
+            previous = get_moe_comm_method(MoECommType.FUSED_MC2, self.moe_config)
+            if getattr(previous, "mega_moe_backend", None) == "deepep":
+                existing = previous.mega_moe_symm_buffer
+                if existing is not None:
+                    fields = ("num_experts", "num_max_tokens_per_rank", "num_topk", "hidden", "intermediate_hidden")
+                    if existing.group is not control_group or any(getattr(existing, k) != params[k] for k in fields):
+                        raise ValueError("DeepEP layers must have a common group and symmetric buffer shape")
+                    return existing
             control_backend = "gloo" if control_group is cpu_group else "device"
             acl_device, acl_status = (
                 _activate_acl_device(current_device)
@@ -606,7 +615,7 @@ class FusedMC2CommImpl(MC2CommImpl):
         # operator auto-computes it with the exact formula of
         # absolute_safe_max_recv_token_num, so log that resolved value.
         logger.info(
-            "CANN MegaMoe sym buffer max_recv_token_num=%d%s (num_max_tokens_per_rank=%d, ep_world_size=%d, "
+            "MegaMoe sym buffer max_recv_token_num=%d%s (num_max_tokens_per_rank=%d, ep_world_size=%d, "
             "num_topk=%d, expert_per_rank=%d).",
             max_recv_token_num if max_recv_token_num > 0 else absolute_safe_max_recv_token_num,
             "" if max_recv_token_num > 0 else " (auto-computed by the operator)",
@@ -617,7 +626,7 @@ class FusedMC2CommImpl(MC2CommImpl):
         )
 
         logger.info(
-            "CANN MegaMoe sym-buffer alloc (must match across all EP ranks): ep_rank=%s ep_world=%s global_bs=%s",
+            "MegaMoe sym-buffer alloc (must match across all EP ranks): ep_rank=%s ep_world=%s global_bs=%s",
             getattr(self.token_dispatcher, "ep_rank_id", "?"),
             getattr(self.token_dispatcher, "ep_world_size", "?"),
             self.token_dispatcher.global_bs,
