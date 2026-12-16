@@ -129,8 +129,8 @@ from .gbsa import (
 from .lightning_indexer import (
     INDEXER_MXFP4_PACKET_BYTES,
     QSAIndexerMetadataProtocol,
-    qsa_select_paged_tokens_lightning_v2,
     indexer_cache_views,
+    qsa_select_paged_tokens_lightning_v2,
     store_quantized_indexer_rows,
 )
 from .oscar import register_oscar_rotations, restore_oscar_output_, rotate_oscar_qkv, validate_oscar_rotations
@@ -2195,12 +2195,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             not hisparse
             and (
                 (kv_format is QSAKVCacheFormat.BF16 and indexer_format is QSAIndexerFormat.BF16)
-                or (
-                    use_mxfp8
-                    and indexer_format is QSAIndexerFormat.FP8_E4M3
-                    and not use_pcp
-                    and not self.is_mtp_qsa
-                )
+                or (use_mxfp8 and indexer_format is QSAIndexerFormat.FP8_E4M3 and not use_pcp and not self.is_mtp_qsa)
             )
             and use_qsa_hotpath()
             and self.attn_output_gate
