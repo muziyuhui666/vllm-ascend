@@ -130,6 +130,7 @@ from .lightning_indexer import (
     INDEXER_MXFP4_PACKET_BYTES,
     QSAIndexerMetadataProtocol,
     qsa_select_paged_tokens_lightning_v2,
+    indexer_cache_views,
     store_quantized_indexer_rows,
 )
 from .oscar import register_oscar_rotations, restore_oscar_output_, rotate_oscar_qkv, validate_oscar_rotations
@@ -912,6 +913,12 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         compressed_slots = compressed_metadata.slot_mapping
         packed = isinstance(compressed_cache, tuple) or compressed_cache.dtype == torch.uint8
         quantized = packed or compressed_cache.dtype == torch.int8
+        fuse_fp8 = (
+            packed
+            and getattr(self, "qsa_indexer_format", None) is QSAIndexerFormat.FP8_E4M3
+            and packed_rows is None
+            and source_row_map is None
+        )
         compression_args = (
             raw_rows,
             position_rows,
@@ -928,7 +935,7 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         compression_kwargs = {} if source_row_map is None else {"source_row_map": source_row_map}
         if (
             use_qsa_hotpath()
-            and not quantized
+            and (not quantized or fuse_fp8)
             and self.compress_ratio == 4
             and (packed_rows is not None or self._fused_norm_rope_eligible(raw_rows, positions))
             # Packed PCP rows already carry canonical MRoPE positions.
@@ -936,12 +943,14 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         ):
             norm = self.k_layernorm
             rotary_cache = self.rotary_emb._match_cos_sin_cache_dtype(raw_rows)  # noqa: SLF001
+            keys, scales = indexer_cache_views(compressed_cache) if fuse_fp8 else (compressed_cache, None)
             fused = try_qsa_compress_groups_norm_rope_store(
                 *compression_args,
                 norm.weight,
                 rotary_cache,
-                compressed_cache,
+                keys,
                 norm.variance_epsilon,
+                **({"compressed_scale_cache": scales} if scales is not None else {}),
                 **({"packed_payload": packed_rows} if packed_rows is not None else {}),
                 **compression_kwargs,
             )
@@ -2184,8 +2193,15 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
 
         if (
             not hisparse
-            and kv_format is QSAKVCacheFormat.BF16
-            and indexer_format is QSAIndexerFormat.BF16
+            and (
+                (kv_format is QSAKVCacheFormat.BF16 and indexer_format is QSAIndexerFormat.BF16)
+                or (
+                    use_mxfp8
+                    and indexer_format is QSAIndexerFormat.FP8_E4M3
+                    and not use_pcp
+                    and not self.is_mtp_qsa
+                )
+            )
             and use_qsa_hotpath()
             and self.attn_output_gate
             and vllm_config.lora_config is None
@@ -2207,7 +2223,9 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         return AutoWeightsLoader(self).load_weights(weights, mapper=mapper)
 
     def forward(self, positions: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
-        if (
+        # A merged C8 layer no longer owns an independent index_qk_proj.
+        # Keep the original fallback for all unmerged quantized layouts.
+        if not self.fuse_indexer_projection and (
             layer_kv_format(self) is not QSAKVCacheFormat.BF16
             or getattr(self.indexer, "qsa_indexer_format", QSAIndexerFormat.BF16) is not QSAIndexerFormat.BF16
         ):
@@ -2442,6 +2460,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             mrope_section=list(self.rotary_emb.mrope_section),
             rope_dim=self.rotary_emb.rotary_dim,
             index_projection=index_projection,
+            planar_kv=layer_kv_format(self) is QSAKVCacheFormat.MXFP8_C8,
         )
 
     def bind_kv_cache(self, kv_cache: QSAKVCache | torch.Tensor) -> None:
