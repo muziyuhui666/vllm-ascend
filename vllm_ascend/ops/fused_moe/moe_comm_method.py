@@ -570,6 +570,9 @@ class FusedMC2CommImpl(MC2CommImpl):
                 activation="swiglu",
                 ranks_per_node=torch.distributed.get_world_size(group=control_group),
             )
+            if hasattr(buffer._runtime, "use_caller_stream"):
+                from vllm_ascend.worker.v2.utils import register_quant_window
+                register_quant_window(buffer)
         else:
             buffer = self.get_symm_buffer_for_mega_moe(
                 mc2_group.device_group,

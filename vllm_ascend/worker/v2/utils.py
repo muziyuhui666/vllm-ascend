@@ -236,6 +236,14 @@ def communicator_switch():
         logger.debug("Restored CudaCommunicator after graph capture.")
 
 
+import weakref
+_quant_windows = weakref.WeakSet()
+
+
+def register_quant_window(buffer):
+    _quant_windows.add(buffer)
+
+
 @contextmanager
 def torch_npu_graph_wrapper(*args, **kwargs):
     # MRV2-specific cleanup hook: intentionally reuse the graph context
@@ -244,7 +252,16 @@ def torch_npu_graph_wrapper(*args, **kwargs):
     enable_super_kernel = get_ascend_config().ascend_compilation_config.enable_super_kernel
     graph = args[0] if args else (kwargs.get("cuda_graph") or kwargs.get("graph"))
     try:
-        with torch.npu.graph(*args, **kwargs), super_kernel_scope("full_model", enable_super_kernel):
+        capture = torch.npu.graph(*args, **kwargs)
+        if _quant_windows:
+            with torch.npu.stream(capture.capture_stream):
+                for b in list(_quant_windows):
+                    with b._lock:
+                        if b._runtime is not None:
+                            b._runtime.use_caller_stream()
+            logger.info_once("DeepEP pre-capture stream handoff to %s: %d registered buffers",
+                             capture.capture_stream, len(_quant_windows))
+        with capture, super_kernel_scope("full_model", enable_super_kernel):
             yield
         if enable_super_kernel and graph is not None:
             graph.super_kernel_optimize()
