@@ -478,8 +478,9 @@ def test_split_qkv_gate_out_and_unit_weight_offset(rows, direct_positions):
 )
 @pytest.mark.skipif(not HAS_TRITON, reason="Triton is not available")
 @pytest.mark.parametrize("rows, separate", [(1, False), (32, True), (129, False), (1, True)])
+@pytest.mark.parametrize("planar_kv", [False, True])
 @torch.inference_mode()
-def test_joint_indexer_qk_and_payload(rows, separate):
+def test_joint_indexer_qk_and_payload(rows, separate, planar_kv):
     qkv, weights, cache, positions, gathered, geometry, expected, gate = _gate_case(rows)
     index_heads, dim = 4, 128
     index = torch.randn(rows, index_heads + 1, dim, dtype=qkv.dtype, device=qkv.device)
@@ -494,6 +495,7 @@ def test_joint_indexer_qk_and_payload(rows, separate):
     q, kv, actual_q, actual_k, actual_payload = triton_split_qkv_indexer_qk_rmsnorm_mrope_with_gate_out(
         projection=qkv if separate else torch.cat((qkv, projection), dim=1),
         index_projection=projection if separate else None,
+        planar_kv=planar_kv,
         q_weight=weights[0],
         k_weight=weights[1],
         index_q_weight=weight,
@@ -505,6 +507,10 @@ def test_joint_indexer_qk_and_payload(rows, separate):
         index_eps=geometry["eps"],
         **geometry,
     )
+    if planar_kv:
+        assert kv[:, 0].is_contiguous() and kv[:, 1].is_contiguous()
+    else:
+        assert kv.is_contiguous()
     for result, reference in zip((q, kv[:, 0], kv[:, 1], gate), expected):
         torch.testing.assert_close(result, reference, rtol=0, atol=0)
     torch.testing.assert_close(actual_q, index_q, rtol=2**-6, atol=2**-6)
