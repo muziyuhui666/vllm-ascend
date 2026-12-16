@@ -716,6 +716,53 @@ class CpuAlloc:
     def bind_ascend_950_threads(self) -> None:
         main_pid = str(psutil.Process().pid)
         self.bind(main_pid, self.assign_main[self.current_npu], True)
+        if os.environ.get("VLLM_ASCEND_ISOLATE_RUNTIME_THREADS") != "1":
+            return
+        cpus = self.assign_main[self.current_npu]
+        try:
+            self._isolate_runtime_threads(cpus)
+        except (OSError, ValueError) as exc:
+            logger.warning("Restoring worker CPU pool after thread placement error: %s", exc)
+            self.bind(main_pid, cpus, True)
+
+    @staticmethod
+    def _runtime_pools(cpus: list[int]) -> dict[str, list[int]] | None:
+        # Keep entire physical cores apart, including non-adjacent SMT siblings.
+        allowed = set(cpus)
+        cores = set()
+        for cpu in allowed:
+            with open(f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list") as f:
+                group = tuple(sorted(DeviceInfo.expand_cpu_list(f.read().strip())))
+            if cpu not in group or not allowed.issuperset(group):
+                return None
+            cores.add(group)
+        if len(cores) < 8 or sum(map(len, cores)) != len(allowed):
+            return None
+        # Preserve the first core and at least four more for worker and profiler.
+        dedicated = sorted(cores)[1:4]
+        pools = {name: [group[0]] for name, group in zip(("RT_RECYCLE", "acl_thread", "release_thread"), dedicated)}
+        pools["worker"] = sorted(allowed.difference(*dedicated))
+        return pools
+
+    @classmethod
+    def _isolate_runtime_threads(cls, cpus: list[int]) -> None:
+        pools = cls._runtime_pools(cpus)
+        if pools is None:
+            logger.warning("Skipping runtime thread isolation: insufficient complete cores")
+            return
+        counts: dict[str, int] = defaultdict(int)
+        for tid in os.listdir("/proc/self/task"):
+            try:
+                with open(f"/proc/self/task/{tid}/comm") as f:
+                    name = f.read().strip()
+                if name.startswith("RT_RECYCLE_"):
+                    name = "RT_RECYCLE"
+                role = name if name in pools else "worker"
+                os.sched_setaffinity(int(tid), pools[role])
+                counts[role] += 1
+            except (FileNotFoundError, ProcessLookupError):
+                continue  # Thread exited during enumeration.
+        logger.info("Runtime thread isolation: pools=%s counts=%s", pools, dict(counts))
 
     def bind_npu_irq(self) -> None:
         if not self._reserve_irq_cpus():

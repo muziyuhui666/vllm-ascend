@@ -1329,5 +1329,56 @@ class TestBindingSwitch(unittest.TestCase):
         mock_cpu_alloc.return_value.run_all.assert_called_once_with(migrate_memory=True)
 
 
+class TestRuntimeThreadIsolation(unittest.TestCase):
+    def test_disjoint_physical_cores(self):
+        def siblings(path):
+            cpu = int(path.split("/cpu")[-1].split("/")[0]) % 8
+            return mock_open(read_data=f"{cpu},{cpu + 8}")()
+
+        with patch("builtins.open", side_effect=siblings):
+            pools = CpuAlloc._runtime_pools(list(range(16)))
+            self.assertIsNone(CpuAlloc._runtime_pools(list(range(15))))
+        self.assertEqual(pools["RT_RECYCLE"], [1])
+        self.assertEqual(pools["acl_thread"], [2])
+        self.assertEqual(pools["release_thread"], [3])
+        self.assertEqual(pools["worker"], [0, 4, 5, 6, 7, 8, 12, 13, 14, 15])
+
+    def test_insufficient_cores(self):
+        with patch("builtins.open", mock_open(read_data="0-1")):
+            self.assertIsNone(CpuAlloc._runtime_pools([0, 1]))
+
+    def test_thread_roles(self):
+        pools = {"worker": [0, 8], "RT_RECYCLE": [1], "acl_thread": [2], "release_thread": [3]}
+        names = iter(["worker", "RT_RECYCLE_6", "acl_thread", "release_thread", "unknown"])
+        with (
+            patch.object(CpuAlloc, "_runtime_pools", return_value=pools),
+            patch("os.listdir", return_value=["1", "2", "3", "4", "5"]),
+            patch("builtins.open", side_effect=lambda path: mock_open(read_data=next(names))()),
+            patch("os.sched_setaffinity") as bind,
+        ):
+            CpuAlloc._isolate_runtime_threads(list(range(16)))
+        self.assertEqual(
+            bind.call_args_list,
+            [call(1, [0, 8]), call(2, [1]), call(3, [2]), call(4, [3]), call(5, [0, 8])],
+        )
+
+    def test_opt_in_and_fallback(self):
+        binder = CpuAlloc.__new__(CpuAlloc)
+        binder.current_npu = 0
+        binder.assign_main = {0: [2, 3]}
+        with (
+            patch.object(CpuAlloc, "bind") as bind,
+            patch.object(CpuAlloc, "_isolate_runtime_threads", side_effect=OSError) as isolate,
+            patch.dict("os.environ", {"VLLM_ASCEND_ISOLATE_RUNTIME_THREADS": "0"}),
+        ):
+            binder.bind_ascend_950_threads()
+            isolate.assert_not_called()
+            with patch.dict("os.environ", {"VLLM_ASCEND_ISOLATE_RUNTIME_THREADS": "1"}):
+                binder.bind_ascend_950_threads()
+            isolate.assert_called_once_with([2, 3])
+            self.assertEqual(bind.call_count, 3)
+            self.assertEqual(bind.call_args_list[-1], bind.call_args_list[0])
+
+
 if __name__ == "__main__":
     unittest.main()
