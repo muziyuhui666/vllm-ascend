@@ -914,3 +914,16 @@ def test_mla_dcp_provider_rejects_missing_decode_metadata(scope):
     provider = MLADCPParamProvider("layer", scope, 2)
     with pytest.raises(AssertionError):
         provider.resolve({"layer": SimpleNamespace(decode=None)})
+
+
+def test_piecewise_caller_stream(monkeypatch):
+    monkeypatch.delenv("VLLM_ASCEND_PIECEWISE_CALLER_STREAM", raising=False)
+    monkeypatch.setenv("VLLM_ASCEND_MEGAMOE_BACKEND", "cann")
+    with patch.object(acl_graph.torch.npu, "current_stream") as current:
+        assert acl_graph._capture_stream_kwargs(CUDAGraphMode.PIECEWISE) == {}
+        monkeypatch.setenv("VLLM_ASCEND_MEGAMOE_BACKEND", "deepep")
+        assert acl_graph._capture_stream_kwargs(CUDAGraphMode.FULL) == {}
+        assert acl_graph._capture_stream_kwargs(CUDAGraphMode.PIECEWISE) == {"stream": current.return_value}
+        monkeypatch.setenv("VLLM_ASCEND_MEGAMOE_BACKEND", "cann")
+        monkeypatch.setenv("VLLM_ASCEND_PIECEWISE_CALLER_STREAM", "1")
+        assert acl_graph._capture_stream_kwargs(CUDAGraphMode.PIECEWISE) == {"stream": current.return_value}
