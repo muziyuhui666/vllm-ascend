@@ -363,9 +363,13 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
             layer._mxfp4_transformed = True
             return
         # MegaMoe and EPLB share one canonical, non-transposed NZ list.
-        use_megamoe = use_cann_megamoe(get_current_vllm_config())
-        use_deepep_megamoe = use_megamoe and get_mega_moe_backend() == "deepep"
-        self.use_expert_weight_list = self.use_expert_weight_list or use_megamoe
+        # Preserve the CANN EPLB short circuit when the expert list is already required.
+        use_deepep_megamoe = False
+        if get_mega_moe_backend() == "deepep":
+            use_deepep_megamoe = use_cann_megamoe(get_current_vllm_config())
+            self.use_expert_weight_list = self.use_expert_weight_list or use_deepep_megamoe
+        elif not self.use_expert_weight_list:
+            self.use_expert_weight_list = use_cann_megamoe(get_current_vllm_config())
         if not hasattr(layer, "_mxfp4_original_shapes"):
             layer._mxfp4_original_shapes = {
                 "w13_weight": tuple(layer.w13_weight.data.shape),
