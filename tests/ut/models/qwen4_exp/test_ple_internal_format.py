@@ -325,3 +325,19 @@ def test_legacy_prefill_patch_skips_removed_upstream_method() -> None:
         "_ascend_original_short_conv_dilated_prefill_batched",
     )
     assert not hasattr(FusedPLELayer, "_short_conv_dilated_prefill_batched")
+
+
+def test_piecewise_ple_reads_current_layer(monkeypatch):
+    import vllm.forward_context as ctx
+
+    layers = [Mock(), Mock()]
+    current = Mock(no_compile_layers={"ple": layers[0]})
+    monkeypatch.setattr(ctx, "get_forward_context", lambda: current)
+    x = torch.ones(2)
+    residual = torch.zeros_like(x)
+    for layer in layers:
+        current.no_compile_layers["ple"] = layer
+        ple._ple_runtime(x, residual, None, "ple")
+        layer._short_conv.assert_called_once_with(x, residual, None)
+    ple._ple_fake(x, residual, None, "ple")
+    assert layers[1]._short_conv.call_count == 1
