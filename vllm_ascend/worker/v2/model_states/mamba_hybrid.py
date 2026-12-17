@@ -542,6 +542,11 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
             num_input_tokens = input_batch.num_tokens_after_padding
 
         is_prefilling_np = input_batch.is_prefilling_np[: input_batch.num_reqs]
+        if input_batch.is_dummy and not for_capture and self.vllm_config.num_scheduled_spec_tokens:
+            # Piecewise capture prepares attention in NONE mode with dummy decode flags.
+            # A row longer than the verify window must use prefill metadata.
+            window = self.vllm_config.num_scheduled_spec_tokens + 1
+            is_prefilling_np = is_prefilling_np | (input_batch.num_scheduled_tokens[: input_batch.num_reqs] > window)
         if input_batch.prefill_runs_as_decode_np is not None:
             # vLLM #58400 runs one-token prompt tails as decodes. Their
             # placeholder drafts need rollback-capable decode metadata.
