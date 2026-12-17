@@ -23,6 +23,8 @@ import torch_npu
 from vllm.config import get_current_vllm_config
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
+from vllm_ascend.ascend_config import get_mega_moe_backend
+from vllm_ascend.ops.fused_moe.moe_utils import load_deepep_mega_moe_ops
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import WeightFormat
@@ -277,6 +279,8 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
         return views
 
     def get_fused_mc2_weights(self, layer: torch.nn.Module) -> MoEWeights:
+        if hasattr(layer, "deepep_megamoe_w1"):
+            return MoEWeights(w1=layer.deepep_megamoe_w1, w2=layer.deepep_megamoe_w2)
         if self.use_expert_weight_list:
             if _EXTRA_CTX.use_mega_moe:
                 # SiTU keeps semantic FP4 on w13; MegaMoe needs packed bytes.
@@ -359,8 +363,9 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
             layer._mxfp4_transformed = True
             return
         # MegaMoe and EPLB share one canonical, non-transposed NZ list.
-        # Evaluate after distributed initialization, when the EP group exists.
-        self.use_expert_weight_list = self.use_expert_weight_list or use_cann_megamoe(get_current_vllm_config())
+        use_megamoe = use_cann_megamoe(get_current_vllm_config())
+        use_deepep_megamoe = use_megamoe and get_mega_moe_backend() == "deepep"
+        self.use_expert_weight_list = self.use_expert_weight_list or use_megamoe
         if not hasattr(layer, "_mxfp4_original_shapes"):
             layer._mxfp4_original_shapes = {
                 "w13_weight": tuple(layer.w13_weight.data.shape),
@@ -381,6 +386,24 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
             )
             k += 1
         layer.w2_weight_scale.data = layer.w2_weight_scale.data.reshape(g, n, k // 2, 2)
+
+        if use_deepep_megamoe:
+            if self._is_situ(layer):
+                raise NotImplementedError("DeepEP MegaMoE currently supports SwiGLU only.")
+            if get_current_vllm_config().parallel_config.enable_eplb:
+                raise NotImplementedError("DeepEP MegaMoE prepared weights do not currently support EPLB updates.")
+            _, _, transform_weights = load_deepep_mega_moe_ops()
+            layer.deepep_megamoe_w1, layer.deepep_megamoe_w2 = transform_weights(
+                (layer.w13_weight.data, layer.w13_weight_scale.data.view(torch.float8_e8m0fnu)),
+                (layer.w2_weight.data, layer.w2_weight_scale.data.view(torch.float8_e8m0fnu)),
+            )
+            del layer.w13_weight
+            del layer.w2_weight
+            del layer.w13_weight_scale
+            del layer.w2_weight_scale
+            torch.npu.empty_cache()
+            layer._mxfp4_transformed = True
+            return
 
         if self.use_expert_weight_list:
             is_situ = self._is_situ(layer)

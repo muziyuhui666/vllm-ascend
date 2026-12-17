@@ -95,3 +95,50 @@ def test_local_prepare_preserves_an_empty_rank(monkeypatch):
     assert prepared.hidden_states is tokens and prepared.router_logits is logits
     assert local.pad_and_split_input_ids(ids) is ids
     assert local.finalize(tokens, False) is tokens
+
+
+@pytest.mark.parametrize("change", [None, "hidden", "group"])
+def test_deepep_reuses_only_compatible_runtime(monkeypatch, change):
+    group = object()
+    params = dict(num_experts=16, num_max_tokens_per_rank=256, num_topk=2, hidden=1024, intermediate_hidden=512)
+    buffer = SimpleNamespace(group=group, **params)
+    if change:
+        setattr(buffer, change, object())
+    previous = SimpleNamespace(mega_moe_backend="deepep", mega_moe_symm_buffer=buffer)
+    monkeypatch.setattr(comm, "get_moe_comm_method", lambda *_: previous)
+    monkeypatch.setattr(comm, "get_mc2_group", lambda: SimpleNamespace(device_group=group))
+    monkeypatch.setattr(torch, "npu", Mock(), raising=False)
+    method = SimpleNamespace(
+        mega_moe_backend="deepep",
+        moe_config=object(),
+        mega_moe_buffer_params=lambda *_: params,
+        token_dispatcher=SimpleNamespace(fault_tolerance_enabled=False),
+    )
+    init = comm.FusedMC2CommImpl._init_mega_moe_symm_buffer
+    if change:
+        with pytest.raises(ValueError, match="symmetric buffer shape"):
+            init(method, is_decode_only_node=False)
+    else:
+        assert init(method, is_decode_only_node=False) is buffer
+
+
+@pytest.mark.parametrize("tokens", [1, 2, 64, 256, 257, 490])
+@pytest.mark.parametrize("rank", range(4))
+def test_deepep_padding_preserves_routes_and_counts(tokens, rank):
+    group = SimpleNamespace(size=lambda: 4, rank=lambda: rank)
+    buf = SimpleNamespace(num_experts=512, group=group, num_max_tokens_per_rank=2048)
+    ids = torch.arange(tokens * 10, dtype=torch.int32).reshape(tokens, 10) % 512
+    x = torch.ones(tokens, 16)
+    scores = torch.ones(tokens, 10)
+    local = slice(rank * 128, (rank + 1) * 128)
+
+    def op(rows, indices, weights, *args):
+        assert len(rows) == max(257, tokens)
+        assert torch.equal(indices[:tokens], ids)
+        assert not weights[tokens:].any()
+        counts = torch.bincount(indices.flatten().long(), minlength=512)[local] * 4
+        return rows, counts
+
+    result, counts = comm._deepep_safe_forward(op, x, ids, scores, None, None, buf, 257)
+    assert torch.equal(result, x)
+    assert torch.equal(counts, torch.bincount(ids.flatten().long(), minlength=512)[local] * 4)
