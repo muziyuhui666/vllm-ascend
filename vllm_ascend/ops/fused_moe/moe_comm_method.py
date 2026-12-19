@@ -612,6 +612,13 @@ class FusedMC2CommImpl(MC2CommImpl):
             # from scheduler/graph config — rank-invariant.
             rank_invariant_cap = getattr(self.token_dispatcher, "max_num_tokens_per_rank", 0)
             num_max_tokens_per_rank = max(1, int(rank_invariant_cap))
+        # Delivery windows are per rank, independent of the current SP shard.
+        if getattr(self, "mega_moe_backend", "cann") == "deepep":
+            window = int(os.getenv("VLLM_ASCEND_DEEPEP_WINDOW", "0"))
+            if window:
+                if window < num_max_tokens_per_rank:
+                    raise ValueError(f"DeepEP window {window} below required capacity {num_max_tokens_per_rank}")
+                num_max_tokens_per_rank = window
         num_topk = self.moe_config.experts_per_token
         num_experts = self.moe_config.num_experts
         expert_per_rank = max(1, num_experts // int(self.token_dispatcher.ep_world_size))
