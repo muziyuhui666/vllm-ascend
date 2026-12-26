@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import dataclasses
+import os
 import weakref
 from collections.abc import Callable
 from contextlib import ExitStack
@@ -26,6 +27,17 @@ from .updatable_graph import (
     SharedSource,
     UpdatableGraph,
 )
+
+def _capture_stream_kwargs(mode: CUDAGraphMode) -> dict[str, Any]:
+    # DeepEP owns scratch on the caller stream. Switching streams during capture
+    # would wait on an event recorded outside the graph.
+    if mode == CUDAGraphMode.PIECEWISE and (
+        os.getenv("VLLM_ASCEND_MEGAMOE_BACKEND", "").strip().lower() == "deepep"
+        or os.getenv("VLLM_ASCEND_PIECEWISE_CALLER_STREAM") == "1"
+    ):
+        return {"stream": torch.npu.current_stream()}
+    return {}
+
 
 _acl_graph_wrappers: weakref.WeakSet[Any] = weakref.WeakSet()
 
@@ -201,7 +213,7 @@ class ACLGraphWrapper:
                 get_offloader().sync_prev_onload()
                 forward_context.capturing = True
                 try:
-                    with torch.npu.graph(aclgraph, pool=self.graph_pool):
+                    with torch.npu.graph(aclgraph, pool=self.graph_pool, **_capture_stream_kwargs(self.runtime_mode)):
                         # `output` is managed by pytorch's aclgraph pool
                         with super_kernel_scope("full_model", self.enable_super_kernel):
                             output = self.runnable(*args, **kwargs)
