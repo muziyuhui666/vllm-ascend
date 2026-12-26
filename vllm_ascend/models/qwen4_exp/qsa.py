@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any, NoReturn, Protocol, TypeAlias, cast
 
 import torch
 from torch import nn
+from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.config.vllm import get_current_vllm_config_or_none
 from vllm.distributed import (
@@ -2862,6 +2863,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         result, _ = self.o_proj(flat)
         return result
 
+    @eager_break_during_capture
     def _run_qsa(
         self,
         hidden_states: torch.Tensor,

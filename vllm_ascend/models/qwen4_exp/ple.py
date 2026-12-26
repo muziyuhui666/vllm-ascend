@@ -25,6 +25,7 @@ from typing import Any, Literal
 import torch
 import torch.nn.functional as F
 import torch_npu
+from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.distributed import get_pcp_group
 from vllm.logger import logger
 from vllm.models.qwen4_exp.amd.ple_layer import Qwen4ExpPLELayer
@@ -263,6 +264,7 @@ def _wrap_ple_short_conv(original: Callable[..., Any]) -> Callable[..., Any]:
     even when convolution raises so the process-wide value is preserved.
     """
 
+    @eager_break_during_capture
     @wraps(original)
     def wrapped(
         self: Any,
