@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Fused load, K dynamic MX quant, V static FP8 quant and scatter for small A5 QSA batches."""
+
 import torch
 from vllm.triton_utils import tl, triton
 
@@ -7,7 +8,7 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa_mx8 import mx8_groups
 
 
 @triton.jit(do_not_specialize=("capacity", "ki", "vi", "kc", "vc", "sc"))
-def _qsa_decode_mx_cache_kernel(k,v,v_scale,slots,kout,vout,sout,capacity,ki,vi,kc,vc,sc):
+def _qsa_decode_mx_cache_kernel(k, v, v_scale, slots, kout, vout, sout, capacity, ki, vi, kc, vc, sc):
     pid = tl.program_id(0)
     head = pid % 2
     row = pid // 2
@@ -29,21 +30,39 @@ def _qsa_decode_mx_cache_kernel(k,v,v_scale,slots,kout,vout,sout,capacity,ki,vi,
 
 
 def try_store_decode(key, value, v_scale, slots, cache):
-    k,v,s = cache[:3]
+    k, v, s = cache[:3]
     rows = key.shape[0]
     if not (
-        key.device.type == "npu" and key.dtype == value.dtype == torch.bfloat16
-        and key.shape == value.shape == (rows, 2, 256) and 0 < rows <= 128
-        and key.stride()[1:] == value.stride()[1:] == (256,1)
-        and v_scale.dtype == torch.bfloat16 and v_scale.numel() == 512 and v_scale.is_contiguous()
-        and slots.is_contiguous() and slots.dtype in (torch.int32,torch.int64) and slots.numel() >= rows
-        and k.shape == v.shape == (k.shape[0],2,128,256) and k.shape[0] > 0
-        and s.shape == (k.shape[0],2,128,8)
-        and all(x.element_size() == 1 and x[:1].is_contiguous() for x in (k,v,s))
+        key.device.type == "npu"
+        and key.dtype == value.dtype == torch.bfloat16
+        and key.shape == value.shape == (rows, 2, 256)
+        and 0 < rows <= 128
+        and key.stride()[1:] == value.stride()[1:] == (256, 1)
+        and v_scale.dtype == torch.bfloat16
+        and v_scale.numel() == 512
+        and v_scale.is_contiguous()
+        and slots.is_contiguous()
+        and slots.dtype in (torch.int32, torch.int64)
+        and slots.numel() >= rows
+        and k.shape == v.shape == (k.shape[0], 2, 128, 256)
+        and k.shape[0] > 0
+        and s.shape == (k.shape[0], 2, 128, 8)
+        and all(x.element_size() == 1 and x[:1].is_contiguous() for x in (k, v, s))
     ):
         return False
-    _qsa_decode_mx_cache_kernel[(rows*2,)](
-        key, value, v_scale, slots, k.view(torch.uint8), v.view(torch.uint8), s.view(torch.uint8),
-        k.shape[0]*128,key.stride(0),value.stride(0),k.stride(0),v.stride(0),s.stride(0)
+    _qsa_decode_mx_cache_kernel[(rows * 2,)](
+        key,
+        value,
+        v_scale,
+        slots,
+        k.view(torch.uint8),
+        v.view(torch.uint8),
+        s.view(torch.uint8),
+        k.shape[0] * 128,
+        key.stride(0),
+        value.stride(0),
+        k.stride(0),
+        v.stride(0),
+        s.stride(0),
     )
     return True
