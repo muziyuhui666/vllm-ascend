@@ -98,6 +98,7 @@ from vllm_ascend.ops.triton.qwen4_exp.mxfp4 import quantize_qsa_mxfp4, store_qsa
 from vllm_ascend.ops.triton.qwen4_exp.qsa import can_fuse_qsa_compress_norm_store, store_qsa_mxfp8_kv
 from vllm_ascend.ops.triton.qwen4_exp.qsa_c8_idx_k_compress import qsa_indexer_prepare
 from vllm_ascend.ops.triton.qwen4_exp.qsa_c8_main_kv import qsa_c8_main_prepare
+from vllm_ascend.ops.triton.qwen4_exp.qsa_d_mx import try_store_decode
 from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import (
     INDEXER_HEAD_DIM,
     INDEXER_MXFP4_KEY_BYTES,
@@ -3333,6 +3334,29 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             run_qsa_hisparse(self, main_metadata, side_metadata, selected, query, key, value, output)
             restore_oscar_output_(self, output)
             return
+        # The MXFP8 decode kernel fuses K/V quantization and the slot scatter.
+        # All other cache layouts, prefill paths and draft layers keep their normal update.
+        if (
+            not main_kv_already_stored
+            and select_rows is None
+            and plan is None
+            and pcp_context is None
+            and source_row_map is None
+            and not use_dcp
+            and not self.is_mtp_qsa
+            and 0 < num_tokens <= 128
+            and getattr(main_metadata, "max_query_len", 0) in (1, 2, 3)
+            and use_qsa_hotpath()
+            and self._has_native_qsa_impl()
+            and layer_kv_format(self) is QSAKVCacheFormat.MXFP8_C8
+        ):
+            main_kv_already_stored = try_store_decode(
+                write_key,
+                write_value,
+                self.v_cache_scale_reciprocal,
+                main_metadata.slot_mapping,
+                self.kv_cache,
+            )
         if not main_kv_already_stored:
             map_kw = {} if source_row_map is None else {"source_row_map": source_row_map}
             self.impl.do_kv_cache_update(
