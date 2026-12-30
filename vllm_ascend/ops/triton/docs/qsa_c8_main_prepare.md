@@ -2,6 +2,8 @@
 
 ## Description
 
+For A5 cache format, scale layout and tests, see [MXFP8 writes](qsa_mxfp8_cache.md).
+
 - **Function**: Fuses Qwen4Exp (`Qwen4-35B-A3B`) and `Qwen3.8-Flash-Next` INT8 C8 QSA main attention `Q` zero-centered RMSNorm + partial NeoX MRoPE, BF16 `Gate` split, inline symmetric INT8 C8 query quantization, and main `K`/`V` RMSNorm + MRoPE + paged INT8 C8 KV cache writes into two `< 48 KB` UB hardware-double-buffered Triton vector kernels (`_qsa_main_q_gate_kernel` and `_qsa_main_kv_c8_kernel`). Standalone `store_qsa_c8_kv_rows` delegates directly to `_qsa_main_kv_c8_kernel` with `APPLY_K_NORM_ROPE = False`, replacing the legacy `_store_c8_kv_rows` kernel.
 - **Formula**:
     - Zero-centered RMSNorm (`w_eff = weight + 1.0`, `D = 256`) and partial interleaved `[11, 11, 10]` NeoX MRoPE (`ROPE_DIM = 64`):
