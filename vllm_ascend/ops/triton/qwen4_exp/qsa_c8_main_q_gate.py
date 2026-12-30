@@ -180,6 +180,7 @@ def launch_qsa_main_q_gate(
     write_bf16_qkv: bool,
     fuse_main_c8_query: bool,
     core_num: int,
+    mx_prefill: bool = False,
 ) -> None:
     """Launch ``_qsa_main_q_gate_kernel`` for main Q RMSNorm+MRoPE (+ INT8 C8 quant) and BF16 Gate split."""
     _qsa_main_q_gate_kernel[(min(core_num, max(total_rows, 1)),)](
@@ -198,7 +199,9 @@ def launch_qsa_main_q_gate(
         cos_sin.stride(0),
         projection.stride(0),
         NUM_Q_HEADS=num_q_heads,
-        Q_CHUNK_HEADS=pick_q_chunk_heads(num_q_heads, fuse_main_c8_query=fuse_main_c8_query),
+        Q_CHUNK_HEADS=16
+        if mx_prefill and num_q_heads == 16
+        else pick_q_chunk_heads(num_q_heads, fuse_main_c8_query=fuse_main_c8_query),
         MAIN_EPS=main_eps,
         SINGLE_POS_AXIS=pos_stride_axis == 0,
         WRITE_BF16_QKV=write_bf16_qkv,

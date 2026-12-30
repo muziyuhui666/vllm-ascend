@@ -192,6 +192,14 @@ def launch_qsa_qli_query(
 ) -> None:
     """Launch ``_qsa_qli_query_kernel`` for Indexer QLIv2 query quantization and head padding."""
     bm_iq = min(_QLI_QUERY_TILE_TOKENS, max(1, 16 // padded_index_heads))
+    if (
+        fp8_index
+        and apply_norm_rope
+        and index_num_q_heads == padded_index_heads == 4
+        and index_head_size == 128
+        and num_live_tokens >= 256
+    ):
+        bm_iq = 16
     grid = (min(core_num, max(triton.cdiv(num_live_tokens, bm_iq), 1)),)
     _qsa_qli_query_kernel[grid](
         iq_view,

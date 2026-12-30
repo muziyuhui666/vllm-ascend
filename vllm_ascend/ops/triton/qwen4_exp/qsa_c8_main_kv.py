@@ -18,6 +18,7 @@ from vllm_ascend.ops.triton.qwen4_exp.c8_utils import (
 )
 from vllm_ascend.ops.triton.qwen4_exp.qsa_c8_main_q_gate import _rmsnorm_neox_mrope, launch_qsa_main_q_gate
 from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import GBSA_PAGE_SIZE, resolve_qsa_kv_layout
+from vllm_ascend.ops.triton.qwen4_exp.qsa_mx8 import mx8_groups
 from vllm_ascend.ops.triton.triton_utils import extract_slice
 
 _MAIN_KV_TILE_TOKENS = 8
@@ -140,6 +141,8 @@ def _qsa_main_kv_c8_kernel(
 ) -> None:
     """BM=8 vectorized main K/V RMSNorm+MRoPE and generalized paged INT8 C8 KV cache writer."""
     HALF_ROPE: tl.constexpr = ROPE_DIM // 2
+    MX: tl.constexpr = kc_ptr.dtype.element_ty == tl.uint8
+    GROUPS: tl.constexpr = HEAD_SIZE // 32 if MX else 1
     KV_SIZE: tl.constexpr = NUM_KV_HEADS * HEAD_SIZE
 
     pid = tl.program_id(0)
@@ -207,18 +210,28 @@ def _qsa_main_kv_c8_kernel(
                 tl.store(out_v_ptr + kv_off, in_v, mask=tok_mask[:, None])
             if FUSE_KV_STORE:
                 vs_h = extract_slice(vs_all, (kv_h, 0), (1, HEAD_SIZE), (1, 1))
-                k_q, v_q, k_sc = _quantize_c8_kv_tile(
-                    k_src, in_v, vs_h, QUANT_MAX, VALUE_MIN, SCALE_MIN, ROUND_K_BF16=APPLY_K_NORM_ROPE
-                )
+                if MX:
+                    codes, k_sc = mx8_groups(k_src, BM_KV * GROUPS)
+                    k_q = codes.reshape(BM_KV, HEAD_SIZE)
+                    v = in_v.to(tl.float32) * vs_h
+                    v_q = tl.cast(
+                        tl.minimum(tl.maximum(v, -448.0), 448.0), tl.float8e4nv, fp_downcast_rounding="rtne"
+                    ).to(tl.uint8, bitcast=True)
+                else:
+                    k_q, v_q, k_sc = _quantize_c8_kv_tile(
+                        k_src, in_v, vs_h, QUANT_MAX, VALUE_MIN, SCALE_MIN, ROUND_K_BF16=APPLY_K_NORM_ROPE
+                    )
                 if fast_tile:
                     page0, ptok0 = slot0 // MAIN_PAGE_SIZE, slot0 % MAIN_PAGE_SIZE
                     ptoks_c = ptok0 + m_offs
                     tl.store(kc_ptr + page0 * s_kc_p + kv_h * s_kc_h + ptoks_c[:, None] * s_kc_t + d_offs[None, :], k_q)
                     tl.store(vc_ptr + page0 * s_vc_p + kv_h * s_vc_h + ptoks_c[:, None] * s_vc_t + d_offs[None, :], v_q)
-                    tl.store(ks_ptr + page0 * s_ks_p + kv_h * s_ks_h + ptoks_c, k_sc)
+                    tl.store(
+                        ks_ptr + page0 * s_ks_p + kv_h * s_ks_h + ptok0 * GROUPS + tl.arange(0, BM_KV * GROUPS), k_sc
+                    )
                 else:
-                    one_off = tl.arange(0, 1)
-                    k_sc_2d = k_sc.reshape(BM_KV, 1)
+                    one_off = tl.arange(0, GROUPS)
+                    k_sc_2d = k_sc.reshape(BM_KV, GROUPS)
                     for m in range(BM_KV):
                         tid_m = tok_base + m
                         sl_m = tl.load(slots_ptr + tid_m, mask=tid_m < num_store_rows, other=-1).to(tl.int64)
@@ -226,10 +239,10 @@ def _qsa_main_kv_c8_kernel(
                             pg_m, pt_m = sl_m // MAIN_PAGE_SIZE, sl_m % MAIN_PAGE_SIZE
                             k_row = extract_slice(k_q, (m, 0), (1, HEAD_SIZE), (1, 1)).reshape(HEAD_SIZE)
                             v_row = extract_slice(v_q, (m, 0), (1, HEAD_SIZE), (1, 1)).reshape(HEAD_SIZE)
-                            ks_row = extract_slice(k_sc_2d, (m, 0), (1, 1), (1, 1)).reshape(1)
+                            ks_row = extract_slice(k_sc_2d, (m, 0), (1, GROUPS), (1, 1)).reshape(GROUPS)
                             tl.store(kc_ptr + pg_m * s_kc_p + kv_h * s_kc_h + pt_m * s_kc_t + d_offs, k_row)
                             tl.store(vc_ptr + pg_m * s_vc_p + kv_h * s_vc_h + pt_m * s_vc_t + d_offs, v_row)
-                            tl.store(ks_ptr + pg_m * s_ks_p + kv_h * s_ks_h + pt_m + one_off, ks_row)
+                            tl.store(ks_ptr + pg_m * s_ks_p + kv_h * s_ks_h + pt_m * GROUPS + one_off, ks_row)
 
 
 def launch_qsa_main_kv_c8(
@@ -259,7 +272,8 @@ def launch_qsa_main_kv_c8(
     cores = get_qsa_c8_vector_cores() if core_num is None else core_num
     num_kv_heads, dim = k_in.shape[1], k_in.shape[2]
     active_rows = total_rows if write_bf16_qkv else num_store_rows
-    bm_kv = _MAIN_KV_TILE_TOKENS if active_rows > _MAIN_KV_SMALL_BATCH_ROWS else 1
+    tile = 16 if kc_view.dtype == torch.uint8 else _MAIN_KV_TILE_TOKENS
+    bm_kv = tile if active_rows > _MAIN_KV_SMALL_BATCH_ROWS else 1
     grid = (min(cores, max(triton.cdiv(active_rows, bm_kv), 1)),)
     slots_in = slots_flat if (not fuse_main_c8_kv or slots_flat.is_contiguous()) else slots_flat.contiguous()
     page_sz = kc_view.shape[1] if fuse_main_c8_kv else GBSA_PAGE_SIZE
@@ -323,6 +337,7 @@ def qsa_c8_main_prepare(
     rope_dim: int,
     write_bf16_qkv: bool = True,
     fuse_main_c8_query: bool = False,
+    mx_store: bool = False,
     main_key_cache: torch.Tensor | None = None,
     main_value_cache: torch.Tensor | None = None,
     main_key_scale_cache: torch.Tensor | None = None,
@@ -357,19 +372,25 @@ def qsa_c8_main_prepare(
         slots_flat = main_slot_mapping.reshape(-1)
         if slots_flat.shape[0] < num_live_tokens:
             raise ValueError("QSA INT8 C8 slot mapping is shorter than num_live_tokens")
-        kc_view, vc_view, ks_view, v_scale_flat = validate_qsa_c8_kv_cache_and_scales(
-            main_key_cache,
-            main_value_cache,
-            main_key_scale_cache,
-            main_v_scale,  # type: ignore[arg-type]
-            num_kv_heads=num_kv_heads,
-            head_size=head_size,
-        )
+        if mx_store:
+            kc_view = main_key_cache.view(torch.uint8).transpose(1, 2)
+            vc_view = main_value_cache.view(torch.uint8).transpose(1, 2)
+            ks_view = main_key_scale_cache.view(torch.uint8).transpose(1, 2)
+            v_scale_flat = main_v_scale.view(-1)
+        else:
+            kc_view, vc_view, ks_view, v_scale_flat = validate_qsa_c8_kv_cache_and_scales(
+                main_key_cache,
+                main_value_cache,
+                main_key_scale_cache,
+                main_v_scale,  # type: ignore[arg-type]
+                num_kv_heads=num_kv_heads,
+                head_size=head_size,
+            )
 
     q_out = torch.empty((total_rows, q_size), dtype=projection.dtype, device=dev) if write_bf16_qkv else None
     kv_out = (
         torch.empty((2, total_rows, kv_size), dtype=projection.dtype, device=dev).transpose(0, 1)
-        if write_bf16_qkv
+        if write_bf16_qkv and not mx_store
         else None
     )
     k_out, v_out = (kv_out[:, 0], kv_out[:, 1]) if kv_out is not None else (flat_gate, flat_gate)
@@ -402,6 +423,7 @@ def qsa_c8_main_prepare(
         write_bf16_qkv,
         fuse_main_c8_query,
         cores,
+        mx_prefill=mx_store,
     )
     if write_bf16_qkv or fuse_kv:
         kv_off = 2 * q_size
@@ -424,7 +446,7 @@ def qsa_c8_main_prepare(
             out_v=v_out,
             pos_stride_axis=pos_s,
             main_eps=main_eps,
-            write_bf16_qkv=write_bf16_qkv,
+            write_bf16_qkv=write_bf16_qkv and not mx_store,
             fuse_main_c8_kv=fuse_kv,
             core_num=cores,
         )

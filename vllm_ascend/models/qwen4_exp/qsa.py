@@ -3055,6 +3055,21 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             and getattr(self, "q_rot", None) is None
         )
         fuse_q = plan is None and store_kv
+        mx_store = (
+            layer_kv_format(self) is QSAKVCacheFormat.MXFP8_C8
+            and projection.dtype == torch.bfloat16
+            and num_tokens == projection.shape[0]
+            and self.head_dim == 256
+            and self.num_kv_heads == 2
+            and self.kv_cache[0].shape[1:] == (2, 128, 256)
+            and self.kv_cache[1].shape == self.kv_cache[0].shape
+            and self.kv_cache[2].shape[1:] == (2, 128, 8)
+            and all(x.element_size() == 1 and x[:1].is_contiguous() for x in self.kv_cache[:3])
+            and self.v_cache_scale_reciprocal.numel() == 512
+            and self.v_cache_scale_reciprocal.is_contiguous()
+            and main_metadata.slot_mapping.numel() == num_tokens
+        )
+        store_kv = store_kv or mx_store
         q_out, kv_out, c8_q_out = qsa_c8_main_prepare(
             projection,
             positions=positions,
@@ -3073,9 +3088,13 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             main_key_cache=self.kv_cache[0] if store_kv else None,
             main_value_cache=self.kv_cache[1] if store_kv else None,
             main_key_scale_cache=self.kv_cache[2] if store_kv else None,
-            main_v_scale=self.fa_v.scale if store_kv else None,
+            mx_store=mx_store,
+            main_v_scale=(self.v_cache_scale_reciprocal if mx_store else self.fa_v.scale if store_kv else None),
             main_slot_mapping=main_metadata.slot_mapping if store_kv else None,
         )
+        if mx_store:
+            empty = gate.new_empty((0, self.num_kv_heads, self.head_dim))
+            return q_out.view(-1, self.num_heads, self.head_dim), empty, empty, raw_index_qk, c8_q_out, True
         if fuse_q:
             empty_kv = gate.new_empty((0, self.num_kv_heads, self.head_dim))
             return gate.view(-1, self.num_heads, self.head_dim), empty_kv, empty_kv, raw_index_qk, c8_q_out, True
