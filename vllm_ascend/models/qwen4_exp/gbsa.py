@@ -51,6 +51,7 @@ def qsa_gbsa_attention(
     has_visible: torch.Tensor | None = None,
     gate_out: torch.Tensor | None = None,
     full_output: torch.Tensor | None = None,
+    allow_separate_result: bool = False,
 ) -> torch.Tensor:
     """Execute BF16, A5 MXFP8/MXFP4, or A2/A3 INT8 GBSA attention over 128-token paged QSA caches."""
     if key_cache.ndim != 4 or value_cache.ndim != 4:
@@ -277,6 +278,9 @@ def qsa_gbsa_attention(
         else:
             torch.where(mask, result, result.new_zeros(()), out=output)
     elif not use_direct_output:
+        # The caller can consume a dense GBSA result directly in the output gate.
+        if allow_separate_result and result.is_contiguous() and result.dtype == output.dtype:
+            return result
         output.copy_(result)
     return output
 
