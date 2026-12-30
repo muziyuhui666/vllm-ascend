@@ -1515,6 +1515,17 @@ class AscendQSAImpl(AttentionImplBase[Any]):
         prepared = None if reuse_selection else getattr(attn_metadata, field, None)
         if prepared is not None:
             metadata["prepared_metadata"] = prepared
+        # Only the ordinary MXFP8 target path can bypass the staging copy.
+        # Keep the original output contract for PCP masking and draft layers.
+        gate_from_result = (
+            kv_format is QSAKVCacheFormat.MXFP8_C8
+            and gate_out is not None
+            and output.device.type == "npu"
+            and not getattr(attn_metadata, "pcp_full_graph", False)
+            and not getattr(layer, "is_mtp_qsa", False)
+        )
+        if gate_from_result:
+            metadata["allow_separate_result"] = True
         result = qsa_gbsa_attention(
             query,
             key_cache,
@@ -1534,6 +1545,9 @@ class AscendQSAImpl(AttentionImplBase[Any]):
                 logger.info_once("MTP QSA executed ordinary GBSA with MXFP8 KV, mode 6.")
             elif kv_format is QSAKVCacheFormat.MXFP4_C4:
                 logger.info_once("MTP QSA executed ordinary GBSA with MXFP4 KV, mode 4.")
+        if gate_from_result:
+            _apply_qsa_gate_out(output, gate_out, num_tokens, src=result)
+            return output[:num_tokens]
         _apply_qsa_gate_out(output, gate_out, num_tokens)
         return result
 
